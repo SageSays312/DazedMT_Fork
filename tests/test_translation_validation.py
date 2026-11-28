@@ -443,6 +443,13 @@ class EmptyProviderContentTests(unittest.TestCase):
             self.assertIn("No translation content returned", mismatch_log)
             self.assertIn("finish_reason=content_filter", mismatch_log)
 
+    def test_engine_angle_markup_is_protected_not_translated(self):
+        """<c:47,120,0,Window> must come back byte-identical, never as prose."""
+        protected, replacements = tr.protect_script_codes("<c:47,120,0,Window>...")
+
+        self.assertNotIn("<c:", protected)
+        self.assertEqual(tr.restore_script_codes(protected, replacements), "<c:47,120,0,Window>...")
+
     def test_bare_li_code_does_not_absorb_the_following_word(self):
         protected, _replacements = tr.protect_script_codes(r"\liWait for it")
 

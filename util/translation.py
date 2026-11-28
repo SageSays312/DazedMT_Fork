@@ -353,7 +353,7 @@ def _estimate_static_token_count(static_system, model):
 # translated. A known bare code is therefore matched as the longest listed
 # prefix of the letter run; any unlisted name keeps the whole run protected.
 # Extra names may be listed, one per line, in data/rpgm_bare_codes.txt.
-_DEFAULT_BARE_CODES = ("tmn", "mn", "vc", "CL", "G", "fb", "fi", "fr", "fo", "ac", "li")
+_DEFAULT_BARE_CODES = ("tmn", "mn", "vc", "CL", "G", "fb", "fi", "fr", "fo", "ac", "li", "mc", "lr")
 
 
 def _bare_code_names():
@@ -399,6 +399,9 @@ PROTECTED_PATTERNS = [
     # ``\Helen``). Protect the slash run separately; target restoration escapes
     # odd runs so they remain literal instead of becoming runtime commands.
     _ORPHAN_BACKSLASH_PATTERN,
+    # Angle-bracket engine markup such as <c:47,120,0,Window> or <br> is not
+    # prose; keep it byte-identical instead of letting the model rewrite it.
+    r'<[A-Za-z/][^<>\n]*>',
     # Dialogue brackets must come back as the same characters, not « » or quotes.
     r'[「」]',
     # Each line break is its own placeholder, so the model cannot merge or drop
