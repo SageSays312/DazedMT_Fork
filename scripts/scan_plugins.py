@@ -59,41 +59,7 @@ def translatable_text(text: str) -> bool:
     return True
 
 
-CALL_RE = re.compile(
-    r"\b(drawTextEx|drawTextWithControls|drawText|drawItemName|addCommand)\s*\(",
-    re.IGNORECASE,
-)
-STRING_LITERAL_RE = re.compile(r"""^\s*(['"])(.*?)\1\s*$""", re.DOTALL)
-
-
-def _first_arg_after(text: str, start: int) -> str:
-    """Return the raw first argument of a call starting at ``start``."""
-    i = start
-    depth = 0
-    in_str = None
-    esc = False
-    while i < len(text):
-        c = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == in_str:
-                in_str = None
-        else:
-            if c in ("'", '"', "`"):
-                in_str = c
-            elif c in "([{":
-                depth += 1
-            elif c in ")]}":
-                if depth == 0:
-                    return text[start:i]
-                depth -= 1
-            elif c == "," and depth == 0:
-                return text[start:i]
-        i += 1
-    return text[start:i]
+# Screen-text calls found in code. First argument must be a string literal.
 
 
 def _code_text_ok(arg_name: str, value: str) -> bool:
@@ -115,19 +81,56 @@ def _code_text_ok(arg_name: str, value: str) -> bool:
 
 
 def scan_code_text(path: Path) -> list[dict]:
-    """Find string literals drawn on screen, read-only and conservative."""
+    """Find string literals drawn on screen, read-only, parsed as JS.
+
+    Uses a real JS parser, so comments, template text and nested calls are not
+    mistaken for draw calls, and the argument list is exact. Only a string
+    literal in the first argument is reported; expressions are skipped.
+    """
+    import esprima
+
     text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = esprima.parseScript(text)
+    except Exception:
+        return []  # not valid standalone JS; header scan still applies
+
+    names = {"drawtextex", "drawtextwithcontrols", "drawtext", "drawitemname", "addcommand"}
     found = []
-    for match in CALL_RE.finditer(text):
-        name = match.group(1)
-        arg = _first_arg_after(text, match.end()).strip()
-        literal = STRING_LITERAL_RE.match(arg)
-        if not literal:
-            continue
-        value = literal.group(2).strip()
-        if not _code_text_ok(name.lower(), value):
-            continue
-        found.append({"file": path.name, "kind": name.lower(), "text": value})
+
+    def callee_name(call):
+        callee = call.callee
+        if callee.type == "Identifier":
+            return callee.name
+        if callee.type == "MemberExpression" and not callee.computed:
+            prop = callee.property
+            return prop.name if prop.type == "Identifier" else None
+        return None
+
+    def walk(node):
+        if isinstance(node, esprima.nodes.Node):
+            if node.type == "CallExpression":
+                name = callee_name(node)
+                if name and name.lower() in names:
+                    args = node.arguments or []
+                    if args and args[0].type == "Literal" and isinstance(args[0].value, str):
+                        value = args[0].value.strip()
+                        if _code_text_ok(name.lower(), value):
+                            quote = args[0].raw[:1] if args[0].raw else "'"
+                            found.append({
+                                "file": path.name,
+                                "kind": name.lower(),
+                                "text": value,
+                                "quote": quote,  # ' or " as written in source
+                                "source": args[0].raw,  # original literal verbatim
+                            })
+            for child in vars(node).values():
+                walk(child)
+        elif isinstance(node, list):
+            for child in node:
+                walk(child)
+
+    walk(tree)
     return found
 
 
