@@ -21,7 +21,7 @@ from pathlib import Path
 HEADER_RE = re.compile(r"/\*:.*?\*/", re.DOTALL)
 # Tags whose text is shown to the player. @desc documents a parameter for the
 # plugin author; it is only included with --include-desc.
-TEXT_TAGS = ("@plugindesc", "@help", "@text", "@note", "@command", "@arg")
+TEXT_TAGS = ("@plugindesc", "@help", "@text", "@command", "@arg")
 DESC_TAGS = ("@desc",)
 # Tags whose value is a setting, never translated.
 SAFE_TAGS = (
@@ -57,6 +57,78 @@ def translatable_text(text: str) -> bool:
     if not re.search(r"[A-Za-z\u3040-\u30ff\u4e00-\u9fff\u0400-\u04ff]", t):
         return False
     return True
+
+
+CALL_RE = re.compile(
+    r"\b(drawTextEx|drawTextWithControls|drawText|drawItemName|addCommand)\s*\(",
+    re.IGNORECASE,
+)
+STRING_LITERAL_RE = re.compile(r"""^\s*(['"])(.*?)\1\s*$""", re.DOTALL)
+
+
+def _first_arg_after(text: str, start: int) -> str:
+    """Return the raw first argument of a call starting at ``start``."""
+    i = start
+    depth = 0
+    in_str = None
+    esc = False
+    while i < len(text):
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == in_str:
+                in_str = None
+        else:
+            if c in ("'", '"', "`"):
+                in_str = c
+            elif c in "([{":
+                depth += 1
+            elif c in ")]}":
+                if depth == 0:
+                    return text[start:i]
+                depth -= 1
+            elif c == "," and depth == 0:
+                return text[start:i]
+        i += 1
+    return text[start:i]
+
+
+def _code_text_ok(arg_name: str, value: str) -> bool:
+    """Reject internal keys, not just any literal."""
+    v = value.strip()
+    if not translatable_text(v):
+        return False
+    if v.startswith("u_") or v.endswith("_"):
+        return False
+    if re.fullmatch(r"[a-z][a-zA-Z0-9_]*", v) and "_" in v:
+        return False  # snake_case key, not a label
+    if re.fullmatch(r"[a-z][a-z0-9]*[A-Z][a-zA-Z0-9]*", v):
+        return False  # camelCase key
+    if arg_name == "addcommand" and re.fullmatch(r"[a-z][a-z0-9_]*", v) and not re.search(r"[A-Z]", v):
+        # addCommand('exitGame') style registration keys are lowercase symbols.
+        if "_" in v or v in ("exit", "cancel", "ok", "yes", "no", "back"):
+            return False
+    return True
+
+
+def scan_code_text(path: Path) -> list[dict]:
+    """Find string literals drawn on screen, read-only and conservative."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    found = []
+    for match in CALL_RE.finditer(text):
+        name = match.group(1)
+        arg = _first_arg_after(text, match.end()).strip()
+        literal = STRING_LITERAL_RE.match(arg)
+        if not literal:
+            continue
+        value = literal.group(2).strip()
+        if not _code_text_ok(name.lower(), value):
+            continue
+        found.append({"file": path.name, "kind": name.lower(), "text": value})
+    return found
 
 
 def scan_header(path: Path, include_desc: bool = False) -> list[dict]:
@@ -104,7 +176,8 @@ def scan(root: Path, include_desc: bool = False) -> dict:
     plugins_dir = find_plugins_dir(root)
     files = sorted(plugins_dir.glob("*.js")) if plugins_dir else []
     report = {"root": str(root), "plugins_dir": str(plugins_dir) if plugins_dir else None,
-              "files_scanned": len(files), "tags": Counter(), "candidates": []}
+              "files_scanned": len(files), "tags": Counter(), "candidates": [],
+              "draw_candidates": []}
     for path in files:
         header = HEADER_RE.search(path.read_text(encoding="utf-8", errors="replace"))
         if header:
@@ -113,6 +186,7 @@ def scan(root: Path, include_desc: bool = False) -> dict:
                 if m:
                     report["tags"][m.group(1).lower()] += 1
         report["candidates"].extend(scan_header(path, include_desc=include_desc))
+        report["draw_candidates"].extend(scan_code_text(path))
     report["tags"] = dict(report["tags"].most_common())
     return report
 
@@ -132,12 +206,16 @@ def main() -> int:
     for tag, count in report["tags"].items():
         mark = "TRANSLATE" if tag in TEXT_TAGS or (tag in DESC_TAGS and args.include_desc) else "keep"
         print(f"  {count:5}  {tag:16} {mark}")
-    print(f"\ntranslatable candidates: {len(report['candidates'])}")
+    print(f"\ntranslatable candidates (header): {len(report['candidates'])}")
     kinds = Counter(c["kind"] for c in report["candidates"])
     for kind, count in kinds.most_common():
         print(f"  {count:5}  {kind}")
     print("\nfirst 12 candidates:")
     for c in report["candidates"][:12]:
+        preview = c["text"].replace("\n", " / ")[:100]
+        print(f"  [{c['kind']}] {c['file']}: {preview}")
+    print(f"\ndrawn-on-screen candidates (code): {len(report['draw_candidates'])}")
+    for c in report["draw_candidates"][:12]:
         preview = c["text"].replace("\n", " / ")[:100]
         print(f"  [{c['kind']}] {c['file']}: {preview}")
     if args.json:
