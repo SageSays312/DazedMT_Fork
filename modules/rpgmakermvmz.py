@@ -250,7 +250,7 @@ BRFLAG = False
 # FIXTEXTWRAP: Rewrap text to WIDTH/NOTEWIDTH.
 FIXTEXTWRAP = False
 # IGNORETLTEXT: Skip Translated Text.
-IGNORETLTEXT = False
+IGNORETLTEXT = True
 # PRESERVEORIGINAL: Store Japanese source in _original fields (maps + database) for re-run safety.
 PRESERVEORIGINAL = True
 # TLSYSTEMVARIABLES: Translate System Variables. (Optional but sometimes necessary. Can break stuff.)
@@ -261,10 +261,10 @@ TLSYSTEMSWITCHES = False
 JOIN408 = False
 
 # Dialogue / Scroll / Choices (Main Codes)
-CODE101 = True
-CODE401 = True
-CODE405 = True
-CODE102 = True
+CODE101 = False
+CODE401 = False
+CODE405 = False
+CODE102 = False
 
 # Optional
 CODE408 = False
@@ -2303,41 +2303,47 @@ def parseNames(data, filename, context):
             pass
 
     def _estimate_names_units(entries, ctx, fname) -> int:
-        # Avoid deep copy - just count fields directly
         count = 0
         try:
             note_regexes = [
                 (r"<note:(.*?)>", False),
-                (r"<PE拡張:(.*?)>", False),
+                (r"<PE�<��?�:(.*?)>", False),
                 (r"<[Hh]int:(.*?)>", False),
                 (r"<SGDescription:(.*?)>", False),
-                (r"<SG説明:\n?(.*?)>", True),
-                (r"<SG説明2:\n?(.*?)>", False),
-                (r"<SG説明3:\n?(.*?)>", False),
-                (r"<SG説明4:\n?(.*?)>", False),
-                (r"<SG説明:.+?Client\s?:.+?\n\n(.*?)>", True),
-                (r"<SGカテゴリ:(.*?)>", False),
+                (r"<SG��??:\n?(.*?)>", True),
+                (r"<SG��??2:\n?(.*?)>", False),
+                (r"<SG��??3:\n?(.*?)>", False),
+                (r"<SG��??4:\n?(.*?)>", False),
+                (r"<SG��??:.+?Client\s?:.+?\n\n(.*?)>", True),
+                (r"<SG�'<�?ţ'?�?�:(.*?)>", False),
                 (r"<Switch Shop Description>\n(.*)\n", False),
                 (r"<MapText:(.*?)>", False),
                 (r"WATs:(.+?)>", False),
                 (r"ADTs?:(.+?)>", False),
                 (r"<detail:(.*?)>", False),
+                (r"<Detail:\s?(.*?)>", False),
+                (r"<help:([^>]*)>", False),
+                (r"<Help:([^>]*)>", False),
+                (r"<STATE_HELP>\n?(.*?)(?:\n<|$)", False),
+                (r"<ShowHoverState:\s?(.+?)>", False),
                 (r"<Name:(.*?)>", False),
+                (r"<tooltip>(.*?)</tooltip>", False),
+                (r"<ToolTip>(.*?)</ToolTip>", False),
                 (r"<sub_1:([^>]+)", True),
                 (r"<sub_2:([^>]+)", True),
                 (r"<sub_3:([^>]+)", True),
                 (r"<infowindow:(.*?)>", True),
                 (r"<dPlnText:(.*?)>", True),
                 (r"<ExtendDesc:(.*?)>", True),
+        (r"<profile>(.*?)</profile>", False),
                 (r"<desc\d:(.*?)>", False),
-                (r"<拡張説明:(.+?)>", False),
+                (r"<�<��?��??:(.+?)>", False),
                 (r"<STS DESC>\n(.+?)\n<", False),
                 (r"text:(.+)>", False),
                 (r"<Skill\d+:(?:\d+,)?([^,>\d][^,>]*)", False),
                 (r"<ClassMessage>\n?(.*?)</ClassMessage>", False),
-                (r"<コメント:\n?(.*?)>", True),
+                (r"<�'?�?��??�??:\n?(.*?)>", True),
             ]
-
             for entry in entries:
                 if not entry:
                     continue
@@ -2346,21 +2352,28 @@ def parseNames(data, filename, context):
                 nn = entry.get("nickname") or ""
                 pf = entry.get("profile") or ""
                 if ctx == "Actors":
-                    if nm: count += 1
-                    if nn: count += 1
-                    if pf: count += 1
+                    if nm:
+                        count += 1
+                    if nn:
+                        count += 1
+                    if pf:
+                        count += 1
                 elif ctx in ["Armors", "Weapons", "Items"]:
-                    if nm: count += 1
-                    if ds: count += 1
+                    if nm:
+                        count += 1
+                    if ds:
+                        count += 1
                 elif ctx == "Skills":
-                    if nm: count += 1
-                    if ds: count += 1
-                    for k in range(1,5):
-                        if entry.get(f"message{k}"): count += 1
+                    if nm:
+                        count += 1
+                    if ds:
+                        count += 1
+                    for k in range(1, 5):
+                        if entry.get(f"message{k}"):
+                            count += 1
                 elif ctx in ["Enemies", "Classes", "MapInfos"]:
-                    if nm: count += 1
-
-                # Notes counting
+                    if nm:
+                        count += 1
                 note = entry.get("note") or ""
                 if isinstance(note, str) and note:
                     for regex, _ww in note_regexes:
@@ -2368,7 +2381,7 @@ def parseNames(data, filename, context):
                             matches = re.findall(regex, note, re.DOTALL)
                         except Exception:
                             matches = []
-                        if regex.startswith(r"<SG説明:"):
+                        if regex.startswith(r"<SG��??:"):
                             for m in matches:
                                 s = m if isinstance(m, str) else (m[0] if m else "")
                                 if "Client:" in s or "Client :" in s:
@@ -2376,8 +2389,11 @@ def parseNames(data, filename, context):
                                 count += 1
                         else:
                             count += len(matches)
-
             return count if count > 0 else 1
+        except Exception:
+            return 1
+        except Exception:
+            return 1
         except Exception:
             return 1
 
@@ -2666,37 +2682,45 @@ def searchNames(data, pbar, context, filename):
     with open("log/translations.txt", "a", encoding="utf-8") as file:
         file.write(f"\n#{context}\n")
 
-    # --- Batching pass: collect all note texts for all note types ---
+        # --- Batching pass: collect all note texts for all note types ---
     note_regexes = [
         (r"<note:(.*?)>", False),
-        (r"<PE拡張:(.*?)>", False),
+        (r"<PE�<��?�:(.*?)>", False),
         (r"<[Hh]int:(.*?)>", False),
         (r"<SGDescription:(.*?)>", False),
-        (r"<SG説明:\n?(.*?)>", True),
-        (r"<SG説明2:\n?(.*?)>", False),
-        (r"<SG説明3:\n?(.*?)>", False),
-        (r"<SG説明4:\n?(.*?)>", False),
-        (r"<SG説明:.+?Client\s?:.+?\n\n(.*?)>", True),
-        (r"<SGカテゴリ:(.*?)>", False),
+        (r"<SG��??:\n?(.*?)>", True),
+        (r"<SG��??2:\n?(.*?)>", False),
+        (r"<SG��??3:\n?(.*?)>", False),
+        (r"<SG��??4:\n?(.*?)>", False),
+        (r"<SG��??:.+?Client\s?:.+?\n\n(.*?)>", True),
+        (r"<SG�'<�?ţ'?�?�:(.*?)>", False),
         (r"<Switch Shop Description>\n(.*)\n", False),
         (r"<MapText:(.*?)>", False),
         (r"WATs:(.+?)>", False),
         (r"ADTs?:(.+?)>", False),
         (r"<detail:(.*?)>", False),
+        (r"<Detail:\s?(.*?)>", False),
+        (r"<help:([^>]*)>", False),
+        (r"<Help:([^>]*)>", False),
+        (r"<STATE_HELP>\n?(.*?)(?:\n<|$)", False),
+        (r"<ShowHoverState:\s?(.+?)>", False),
         (r"<Name:(.*?)>", False),
+        (r"<tooltip>(.*?)</tooltip>", False),
+        (r"<ToolTip>(.*?)</ToolTip>", False),
         (r"<sub_1:([^>]+)", True),
         (r"<sub_2:([^>]+)", True),
         (r"<sub_3:([^>]+)", True),
         (r"<infowindow:(.*?)>", True),
         (r"<dPlnText:(.*?)>", True),
         (r"<ExtendDesc:(.*?)>", True),
+        (r"<profile>(.*?)</profile>", False),
         (r"<desc\d:(.*?)>", False),
-        (r"<拡張説明:(.+?)>", False),
+        (r"<�<��?��??:(.+?)>", False),
         (r"<STS DESC>\n(.+?)\n<", False),
         (r"text:(.+)>", False),
         (r"<Skill\d+:(?:\d+,)?([^,>\d][^,>]*)", False),
         (r"<ClassMessage>\n?(.*?)</ClassMessage>", False),
-        (r"<コメント:\n?(.*?)>", True),
+        (r"<�'?�?��??�??:\n?(.*?)>", True),
     ]
     # For each entry, collect all note matches
     for idx, entry in enumerate(data):
@@ -2705,23 +2729,18 @@ def searchNames(data, pbar, context, filename):
         note = entry["note"]
         for regex, wordwrap in note_regexes:
             matches = re.findall(regex, note, re.DOTALL)
-            # Special filter for <SG説明:...> to skip if 'Client' is in the match
-            if regex.startswith(r"<SG説明:"):
+            if regex.startswith(r"<SG��??:"):
                 for m in matches:
                     match_text = m if isinstance(m, str) else m[0]
-                    # Skip SG説明 blocks that include a Client: section header
                     if "Client:" in match_text or "Client :" in match_text:
                         continue
-                    # Skip if IGNORETLTEXT is enabled and no Japanese text
                     if IGNORETLTEXT and not _has_source_text(match_text):
                         continue
-                    # Normalize for AI (collapse intra-paragraph \n, keep headers)
                     notesBatch.append(_normalize_sg_desc(match_text))
                     notesBatchMap.append((idx, regex, match_text, wordwrap))
             else:
                 for m in matches:
                     match_text = m if isinstance(m, str) else m[0]
-                    # Skip if IGNORETLTEXT is enabled and no Japanese text
                     if IGNORETLTEXT and not _has_source_text(match_text):
                         continue
                     notesBatch.append(match_text)
@@ -2734,7 +2753,6 @@ def searchNames(data, pbar, context, filename):
         translatedNotesBatch = response[0]
         totalTokens[0] += response[1][0]
         totalTokens[1] += response[1][1]
-        # Notes don't update progress
 
     # --- Insert translated notes back ---
     note_insert_idx = 0
@@ -2743,12 +2761,11 @@ def searchNames(data, pbar, context, filename):
             break
         translated = translatedNotesBatch[note_insert_idx]
         if wordwrap:
-            if regex.startswith(r"<SG説明:"):
+            if regex.startswith(r"<SG��??:"):
                 translated = dazedwrap.wrapSGDesc(translated, width=NOTEWIDTH)
             else:
                 translated = dazedwrap.wrapText(translated, width=NOTEWIDTH)
             translated = translated.replace('"', "")
-        # Use a safe literal match for the replacement (no re.escape, just str.replace)
         data[idx]["note"] = data[idx]["note"].replace(match_text, translated, 1)
         note_insert_idx += 1
 

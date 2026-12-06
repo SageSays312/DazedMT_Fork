@@ -183,13 +183,19 @@ fi
 
 activate_venv
 
+# The parent shell may already have another virtual environment active, so
+# `python` can still resolve outside this project's venv. Force the project
+# venv to the front and use its interpreter explicitly below.
+VENV_PY="$VENV_DIR/bin/python"
+export PATH="$VENV_DIR/bin:$PATH"
+
 echo "Checking dependencies..."
 echo "Checking if requirements are satisfied..."
-if ! python -m util.dependencies >/dev/null 2>&1; then
+if ! "$VENV_PY" -m util.dependencies >/dev/null 2>&1; then
     echo "Upgrading pip..."
-    python -m pip install --upgrade pip >/dev/null 2>&1
+    "$VENV_PY" -m pip install --upgrade pip >/dev/null 2>&1
     echo "Installing/updating requirements..."
-    if ! pip install -r requirements.txt; then
+    if ! "$VENV_PY" -m pip install -r requirements.txt; then
         die "Failed to install requirements."
     fi
     echo "Dependencies installed successfully"
@@ -203,7 +209,7 @@ echo "   Launching DazedTL GUI..."
 echo "=========================================="
 echo
 
-if ! exec python "$SCRIPT_DIR/scripts/start_gui.py"; then
+if ! exec "$VENV_PY" "$SCRIPT_DIR/scripts/start_gui.py"; then
     echo
     echo "ERROR: Failed to launch GUI."
     echo "Check the error messages above."

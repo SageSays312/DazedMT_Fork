@@ -450,6 +450,16 @@ class EmptyProviderContentTests(unittest.TestCase):
         self.assertNotIn("<c:", protected)
         self.assertEqual(tr.restore_script_codes(protected, replacements), "<c:47,120,0,Window>...")
 
+    def test_plugin_percent_placeholders_are_protected_not_translated(self):
+        """Plugin format slots like %1 must survive translation unchanged."""
+        source = "All %1 hit %2 for 100% damage"
+        protected, replacements = tr.protect_script_codes(source)
+
+        self.assertNotIn("%1", protected)
+        self.assertNotIn("%2", protected)
+        self.assertIn("100%", protected)  # percentages are prose, not slots
+        self.assertEqual(tr.restore_script_codes(protected, replacements), source)
+
     def test_bare_li_code_does_not_absorb_the_following_word(self):
         protected, _replacements = tr.protect_script_codes(r"\liWait for it")
 

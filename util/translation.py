@@ -402,6 +402,9 @@ PROTECTED_PATTERNS = [
     # Angle-bracket engine markup such as <c:47,120,0,Window> or <br> is not
     # prose; keep it byte-identical instead of letting the model rewrite it.
     r'<[A-Za-z/][^<>\n]*>',
+    # Plugin format placeholders (%1, %2, ...) are substituted at runtime; a
+    # space or reordering breaks the plugin's output.
+    r'%\d+',
     # Dialogue brackets must come back as the same characters, not « » or quotes.
     r'[「」]',
     # Each line break is its own placeholder, so the model cannot merge or drop

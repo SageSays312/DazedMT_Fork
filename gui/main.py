@@ -898,6 +898,7 @@ from gui.skills_tab import SkillsTab
 from gui.len_translation_tab import LenTranslationTab
 from gui.batch_tab import BatchTab
 from gui.evaluation_tab import EvaluationTab
+from gui.scan_plugins_tab import ScanPluginsTab
 
 class DazedMTLGUI(QMainWindow):
     """Main GUI window for DazedTL."""
@@ -912,6 +913,7 @@ class DazedMTLGUI(QMainWindow):
     PAGE_CONFIG = 7
     PAGE_EVALUATION = 8
     PAGE_LEN_TRANSLATION = 9
+    PAGE_SCAN_PLUGINS = 10
 
     def __init__(self):
         super().__init__()
@@ -1275,6 +1277,15 @@ class DazedMTLGUI(QMainWindow):
         btn_len.clicked.connect(lambda: self.switch_page(self.PAGE_LEN_TRANSLATION))
         sidebar_layout.insertWidget(2, btn_len)
         self.nav_buttons.append(btn_len)
+
+        # Scan RPG Maker MV/MZ plugins for translatable text; sync separately.
+        btn_scan_plugins = self.create_nav_button("S", "Scan Plugins")
+        btn_scan_plugins.setToolTip(
+            "Scan Plugins - find translatable RPG Maker plugin text, translate selected, sync to game"
+        )
+        btn_scan_plugins.clicked.connect(lambda: self.switch_page(self.PAGE_SCAN_PLUGINS))
+        sidebar_layout.addWidget(btn_scan_plugins)
+        self.nav_buttons.append(btn_scan_plugins)
         
         sidebar_layout.addStretch()
 
@@ -1388,6 +1399,10 @@ class DazedMTLGUI(QMainWindow):
             self, settings=self.settings, open_version_tracking=self._open_len_version_tracking,
         )
         self.content_stack.addWidget(self.len_translation_tab)
+
+        # Scan Plugins Tab (index 10)
+        self.scan_plugins_tab = ScanPluginsTab(self, project_root=PROJECT_ROOT)
+        self.content_stack.addWidget(self.scan_plugins_tab)
 
     def _open_len_version_tracking(self, game_root: str) -> None:
         self.version_update_tab.select_len_project(game_root)

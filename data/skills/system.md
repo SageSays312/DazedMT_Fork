@@ -20,6 +20,7 @@ OUTPUT:
 }
 
 - Return ONLY the JSON object. No markdown fences, no ```json, no preamble, no commentary.
+- Output must be valid UTF-8 only (use proper UTF-8 for all non-ASCII characters; never output garbled/mojibake text).
 - Keys must be byte-identical to input (same order, same count).
 - If the input has 25 entries, the output has exactly 25 entries.
 - Never merge entries. Never split entries. Never add new keys. Never skip entries.

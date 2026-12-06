@@ -16,6 +16,7 @@ REQUIRED_MODULES = {
     "tiktoken": "tiktoken",
     "tqdm": "tqdm",
     "jsbeautifier": "jsbeautifier",
+    "esprima": "esprima",
     "pillow": "PIL",
     "PyQt5": "PyQt5",
     "qtawesome": "qtawesome",

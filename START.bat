@@ -1,6 +1,9 @@
 @echo off
 setlocal EnableDelayedExpansion
 
+:: Always run from the repository root, even when launched from another folder.
+cd /d "%~dp0"
+
 echo ==========================================
 echo    DazedTL Startup Script
 echo ==========================================
@@ -154,6 +157,11 @@ if errorlevel 1 (
 echo Virtual environment activated
 echo.
 
+:: The parent shell may already have another virtual environment active, so
+:: `python` can still resolve outside this project's venv. Force the project
+:: venv to the front and use its interpreter explicitly below.
+set "PATH=!VENV_DIR!\Scripts;!PATH!"
+
 :: (proceeding to dependency checks and launch)
 
 :: Check and install dependencies
@@ -161,12 +169,12 @@ echo Checking dependencies...
 echo Checking if requirements are satisfied...
 
 :: Check package availability without importing heavyweight provider SDKs.
-python -m util.dependencies >nul 2>&1
+"!VENV_DIR!\Scripts\python.exe" -m util.dependencies >nul 2>&1
 if errorlevel 1 (
     echo Upgrading pip...
-    python -m pip install --upgrade pip >nul 2>&1
+    "!VENV_DIR!\Scripts\python.exe" -m pip install --upgrade pip >nul 2>&1
     echo Installing/updating requirements...
-    pip install -r requirements.txt
+    "!VENV_DIR!\Scripts\python.exe" -m pip install -r requirements.txt
     if errorlevel 1 (
         echo ERROR: Failed to install requirements.
         pause
@@ -184,7 +192,7 @@ echo    Launching DazedTL GUI...
 echo ==========================================
 echo.
 
-python scripts/start_gui.py
+"!VENV_DIR!\Scripts\python.exe" scripts/start_gui.py
 
 :: Check if GUI launched successfully
 if errorlevel 1 (
