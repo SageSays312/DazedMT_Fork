@@ -11,6 +11,7 @@ separate Sync action. Only text fields marked translatable are changed.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -73,6 +74,7 @@ ALLOWED_KINDS = (
     "drawtext", "drawtextex", "drawtextwithcontrols",   # code
     "drawitemname", "addcommand", "header", "meta",
     "parameter",                                        # plugins.js parameter value
+    "param_json_text",                                  # JSON-in-string plugin params
     "quest_name", "quest_desc", "quest_thumbtitle", "quest_objective",
     "quest_dialog", "quest_diary", "quest_summary", "quest_title",
 )
@@ -141,8 +143,15 @@ def translate_texts(texts: list[str], filename: str = "plugin") -> tuple[list[st
     values = [str(text) for text in texts]
     if not values:
         return [], 0, 0
+    # Refuse to translate corrupted text
+    for i, v in enumerate(values):
+        if "�" in v:
+            raise ValueError(f"Refusing to translate text containing replacement character (U+FFFD) at index {i}")
+    # Protect newlines from being mangled
+    _NL_PH = "<<<NL>>>"
+    protected = [v.replace("\n", _NL_PH) for v in values]
     resp = sharedtranslateAI(
-        text=values,
+        text=protected,
         history="",
         config=TRANSLATION_CONFIG,
         filename=filename,
@@ -151,7 +160,8 @@ def translate_texts(texts: list[str], filename: str = "plugin") -> tuple[list[st
     if not isinstance(result, list) or len(result) != len(values):
         got = len(result) if isinstance(result, list) else type(result).__name__
         raise ValueError(f"expected {len(values)} translations, got {got}")
-    return [str(item) for item in result], int(resp[1][0]), int(resp[1][1])
+    restored = [str(item).replace(_NL_PH, "\n") for item in result]
+    return restored, int(resp[1][0]), int(resp[1][1])
 
 
 def _batch_size() -> int:
@@ -163,7 +173,15 @@ def _batch_size() -> int:
 
 
 def _refresh_vocab(game_root: Path | None = None) -> None:
-    """Reload the glossary so edits apply without restarting the app."""
+    """Reload the glossary and system prompt so edits/game skills apply
+    without restarting the app.
+
+    The prompt uses the same pipeline as dialog translation
+    (util.skills.load_system_prompt): data/skills/system.md with
+    {SOURCE_LANG}/{TARGET_LANG} rendered, plus the per-game overlays
+    (.dazedtl/skills/game.md Translation Frame, quirks.md, custom *.md)
+    when a game root is known (argument or DAZED_GAME_ROOT).
+    """
     try:
         if game_root is not None:
             from util.paths import read_game_glossary
@@ -173,15 +191,25 @@ def _refresh_vocab(game_root: Path | None = None) -> None:
         TRANSLATION_CONFIG.vocab = glossary
     except Exception:
         pass
+    try:
+        from util.skills import load_system_prompt
+        TRANSLATION_CONFIG.prompt = load_system_prompt(game_root)
+    except Exception:
+        pass
 
 
 def translate_selected(project_root: Path, selected: list[dict], estimate: bool = False,
-                       progress=None, game_root: Path | None = None) -> dict:
+                       progress=None, game_root: Path | None = None,
+                       file_event=None, log=None) -> dict:
     """Translate only selected translatable candidates. Nothing else changes.
 
     selected: list of {"file","kind","text","quote","source","field","tag",
                        "arg_index","origin","start","end"}.
     progress: optional ``fn(done, total, message)`` called after each batch.
+    file_event: optional ``fn(filename, status, detail)`` for per-file run-view
+                updates (Translating/Done/Failed/Skipped) used by the GUI.
+    log: optional ``fn(line)`` receiving the same debug lines that are printed
+         to stdout and written to plugins_translate_debug.log.
 
     Safe write-back:
       * only explicitly translatable kinds are considered;
@@ -202,6 +230,22 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
     if not estimate:
         src_root, out_root = ensure_workspace(project_root)
     result = {"translated": 0, "skipped": 0, "tokens": [0, 0], "files": {}, "errors": []}
+
+    def _file_event(name: str, status: str, detail: str = "") -> None:
+        """Best-effort per-file status callback for the GUI run view."""
+        if file_event is not None:
+            try:
+                file_event(name, status, detail)
+            except Exception:
+                pass
+
+    def _debug_log(line: str) -> None:
+        """Best-effort mirror of debug lines for the GUI log panel."""
+        if log is not None:
+            try:
+                log(line)
+            except Exception:
+                pass
 
     by_file: dict[str, list[dict]] = {}
     for cand in selected:
@@ -248,12 +292,14 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
         src_path = src_root / name
         if not src_path.is_file():
             result["errors"].append(f"missing source {name}")
+            _file_event(name, "Failed", "missing source file")
             advance(len(cands), name)
             continue
         try:
             original = src_path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             result["errors"].append(f"{name}: {exc}")
+            _file_event(name, "Failed", str(exc))
             advance(len(cands), name)
             continue
 
@@ -265,6 +311,7 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
             if err:
                 msg += f" ({err})"
             result["errors"].append(msg)
+            _file_event(name, "Skipped", "original JS is not parseable")
             if not estimate:
                 out_path = out_root / name
                 _atomic_write(out_path, original)
@@ -274,6 +321,7 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
 
         if estimate:
             result["translated"] += len(cands)
+            _file_event(name, "Done", f"{len(cands)} string(s) estimated")
             advance(len(cands), name)
             continue
 
@@ -282,7 +330,14 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
         # Apply replacements from last span to first so earlier offsets stay
         # valid. Fall back to exact literal matching only when no span is known.
         edits: list[tuple[int, int, str, str, str]] = []  # start,end,replacement,kind,preview
+        # JSON-in-string parameters: (start, end, quote) -> [(json_path, translated), ...]
+        json_groups: dict[tuple[int, int, str], list] = {}
         batch_size = _batch_size()
+        file_done = 0
+        t_before = result["translated"]
+        s_before = result["skipped"]
+        e_before = len(result["errors"])
+        _file_event(name, "Translating", f"0/{len(cands)}")
 
         for offset in range(0, len(cands), batch_size):
             chunk = cands[offset:offset + batch_size]
@@ -298,6 +353,7 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
                 preview_send = [str(v)[:120].replace("\n", "\\n") for v in values[:5]]
                 log_line = f"[pluginscan] send to API ({name}, chunk {offset//batch_size + 1}, {len(values)} items): {preview_send}{' ...' if len(values) > 5 else ''}"
                 print(log_line)
+                _debug_log(log_line)
                 try:
                     log_path = _workspace_root(project_root) / "plugins_translate_debug.log"
                     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -312,6 +368,7 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
                 preview_recv = [str(t)[:120].replace("\n", "\\n") for t in translations[:5]]
                 log_line2 = f"[pluginscan] recv from API: {preview_recv}{' ...' if len(translations) > 5 else ''}"
                 print(log_line2)
+                _debug_log(log_line2)
                 try:
                     with open(log_path, "a", encoding="utf-8") as lf:
                         lf.write(log_line2 + "\n")
@@ -323,7 +380,10 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
             except Exception as exc:  # keep this chunk unchanged on any failure
                 result["errors"].append(f"{name}: {exc}")
                 result["skipped"] += len(chunk)
+                _debug_log(f"[pluginscan] ❌ {name}: {exc}")
                 advance(len(chunk), name)
+                file_done += len(chunk)
+                _file_event(name, "Translating", f"{file_done}/{len(cands)}")
                 continue
             result["tokens"][0] += tin
             result["tokens"][1] += tout
@@ -342,6 +402,28 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
 
                 kind_str = str(cand.get("kind", origin or "code"))
                 preview = (value[:60] + "...") if len(value) > 60 else value
+
+                if kind_str == "param_json_text" and origin == "plugins":
+                    # JSON-in-string parameter: every text inside one parameter
+                    # shares the literal's span, so collect them and rebuild the
+                    # whole parameter after batching (see _rebuild_json_param_literal)
+                    # instead of emitting one literal edit per text.
+                    json_path = str(cand.get("json_path", ""))
+                    lit_start = cand.get("start")
+                    lit_end = cand.get("end")
+                    source_s = source if isinstance(source, str) else ""
+                    if (json_path and lit_start is not None and lit_end is not None
+                            and source_s
+                            and text[int(lit_start):int(lit_end)] == source_s):
+                        json_groups.setdefault(
+                            (int(lit_start), int(lit_end), quote), []
+                        ).append((json_path, translated))
+                    else:
+                        result["skipped"] += 1
+                        _debug_log(
+                            f"[pluginscan] JSON param span mismatch ({json_path}); skipped")
+                    continue
+
                 if origin == "header" or (not source and tag in HEADER_TEXT_TAGS):
                     span = _find_header_field_span(text, tag, value)
                     if span is None:
@@ -375,6 +457,28 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
                 changed += 1
 
             advance(len(chunk), name)
+            file_done += len(chunk)
+            _file_event(name, "Translating", f"{file_done}/{len(cands)}")
+
+        # Rebuild JSON-in-string parameters: one edit per parameter literal,
+        # re-serializing the parsed JSON with the translated texts in place.
+        for (jstart, jend, jquote), jitems in json_groups.items():
+            replacement, applied, failed = _rebuild_json_param_literal(
+                text, jstart, jend, jquote, jitems)
+            if replacement is None:
+                msg = (f"{name}: JSON parameter rebuild failed "
+                       f"({'; '.join(str(f) for f in failed[:3])})")
+                result["errors"].append(msg)
+                result["skipped"] += len(jitems)
+                _debug_log(f"[pluginscan] ❌ {msg}")
+                continue
+            if failed:
+                _debug_log(f"[pluginscan] {name}: unresolved JSON paths: {failed}")
+            edits.append((jstart, jend, replacement, "param_json_text",
+                          f"{applied} JSON text(s) rebuilt"))
+            result["translated"] += applied
+            result["skipped"] += len(failed)
+            changed += applied
 
         if edits:
             # Defence: never apply two edits to the same/overlapping span. Such
@@ -455,6 +559,14 @@ def translate_selected(project_root: Path, selected: list[dict], estimate: bool 
             # Still emit an unchanged copy; never write invalid JS.
             _atomic_write(out_path, original)
         result["files"][name] = str(out_path)
+        ft = result["translated"] - t_before
+        fs = result["skipped"] - s_before
+        fe = len(result["errors"]) - e_before
+        if fe:
+            _file_event(name, "Failed",
+                        f"{ft} translated, {fs} skipped, {fe} error(s)")
+        else:
+            _file_event(name, "Done", f"{ft} translated, {fs} skipped")
 
     return result
 
@@ -687,6 +799,133 @@ def _quote(q: str, value: str) -> str:
         else:
             out.append(ch)
     return q + "".join(out) + q
+
+
+# ---------------- JSON-in-string parameter rebuild ----------------
+# All texts inside one plugins.js JSON parameter share the parameter literal's
+# span, so per-candidate literal replacement would collapse the whole parameter
+# into a single string. Instead, translated texts are collected per literal and
+# the parsed JSON is re-serialized with the translations in place — one edit
+# per parameter, validated like every other edit.
+
+_JSON_SEP = (",", ":")
+_JSON_PATH_TOKEN_RE = re.compile(r"\[(\d+)\]|([^.\[\]]+)")
+
+
+def _parse_json_path(path: str) -> list:
+    """Parse a scanner ``json_path`` into ``[('idx', i) | ('key', name), ...]``.
+
+    Grammar produced by ``scripts/scan_plugins``: list indices as ``[i]``,
+    dict keys as ``.key`` (bare at the JSON root). Keys never contain ``.``,
+    ``[`` or ``]``.
+    """
+    toks = []
+    for m in _JSON_PATH_TOKEN_RE.finditer(path or ""):
+        if m.group(1) is not None:
+            toks.append(("idx", int(m.group(1))))
+        else:
+            toks.append(("key", m.group(2)))
+    return toks
+
+
+def _json_step(container, kind, name, rest, new_text) -> bool:
+    """Apply one path segment inside ``container`` (mutated in place)."""
+    if kind == "idx":
+        if not isinstance(container, list) or not (0 <= name < len(container)):
+            return False
+        child = container[name]
+    else:
+        if not isinstance(container, dict) or name not in container:
+            return False
+        child = container[name]
+    new_child, ok = _set_json_text(child, rest, new_text)
+    if not ok:
+        return False
+    if kind == "idx" and not rest and isinstance(child, str):
+        # arrayjson element slots are JSON-encoded strings; keep the encoding.
+        try:
+            if isinstance(json.loads(child), str):
+                new_child = json.dumps(new_text, ensure_ascii=False)
+        except Exception:
+            pass
+    container[name] = new_child
+    return True
+
+
+def _set_json_text(node, toks, new_text):
+    """Return ``(replacement, ok)`` for the text slot at ``toks`` in ``node``.
+
+    String-wrapped JSON containers (struct/arraystruct/arrayjson slots) are
+    parsed, mutated and re-serialized, so ``replacement`` is exactly what the
+    parent slot must store.
+    """
+    if not toks:
+        return new_text, True
+    kind, name = toks[0]
+    if isinstance(node, str):
+        try:
+            inner = json.loads(node)
+        except Exception:
+            return node, False
+        if not isinstance(inner, (dict, list)):
+            return node, False
+        if _json_step(inner, kind, name, toks[1:], new_text):
+            return json.dumps(inner, ensure_ascii=False, separators=_JSON_SEP), True
+        return node, False
+    if _json_step(node, kind, name, toks[1:], new_text):
+        return node, True
+    return node, False
+
+
+def _decode_js_string_literal(raw: str):
+    """Decode a JS string literal to its value using esprima."""
+    import esprima
+    tree = esprima.parseScript("var __dazedtl_json_probe = " + raw + ";")
+    init = tree.body[0].declarations[0].init
+    if getattr(init, "type", "") != "Literal":
+        return None
+    return init.value
+
+
+def _rebuild_json_param_literal(text: str, start: int, end: int, quote: str,
+                                items: list):
+    """Rebuild one plugins.js JSON parameter literal with translated texts.
+
+    ``items`` is a list of ``(json_path, translated_text)``. Returns
+    ``(replacement_literal, applied_count, failed_paths)``; ``replacement``
+    is ``None`` when nothing could be applied (caller leaves the file alone).
+    """
+    raw = text[start:end]
+    try:
+        value = _decode_js_string_literal(raw)
+    except Exception as exc:
+        return None, 0, [f"decode failed: {exc}"]
+    if not isinstance(value, str):
+        return None, 0, ["parameter value is not a string"]
+    try:
+        structure = json.loads(value)
+    except Exception as exc:
+        return None, 0, [f"parameter JSON parse failed: {exc}"]
+    applied = 0
+    failed = []
+    for json_path, new_text in items:
+        toks = _parse_json_path(json_path)
+        if not toks:
+            failed.append(json_path)
+            continue
+        node, ok = _set_json_text(structure, toks, new_text)
+        if ok:
+            structure = node
+            applied += 1
+        else:
+            failed.append(json_path)
+    if not applied:
+        return None, 0, failed
+    try:
+        new_value = json.dumps(structure, ensure_ascii=False, separators=_JSON_SEP)
+    except Exception as exc:
+        return None, 0, [f"re-serialize failed: {exc}"]
+    return _quote(quote, new_value), applied, failed
 
 
 def _game_destination(game_plugins_dir: Path, name: str) -> Path:

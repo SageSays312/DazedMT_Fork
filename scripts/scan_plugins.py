@@ -54,18 +54,69 @@ def find_plugins_js(plugins_dir: Path | None) -> Path | None:
     return None
 
 
+# Values that are editor/UI boilerplate or structural JSON, never player-facing
+# prose. Compared case-insensitively against the stripped value.
+_NON_TRANSLATABLE = {
+    "true", "false", "null", "undefined", "on", "off", "auto", "none",
+    "n/a", "na", "plugin parameters", "read the help file",
+}
+_STRUCTURAL_RE = re.compile(r"^[\[\]\{\}\s,]*$")
+
+
 def translatable_text(text: str) -> bool:
     """Text worth translating: contains letters and is not code/path/setting."""
     t = text.strip()
     if len(t) < 2:
         return False
-    if t in ("true", "false", "null", "undefined", "on", "off", "auto", "none"):
+    if t.lower() in _NON_TRANSLATABLE:
         return False
     if t.isdigit():
+        return False
+    if _STRUCTURAL_RE.match(t):
         return False
     if "/" in t or "\\" in t or t.endswith(".js") or t.endswith(".png"):
         return False
     # Must contain a letter; ignore pure punctuation/emoji.
+    if not re.search(r"[A-Za-z\u3040-\u30ff\u4e00-\u9fff\u0400-\u04ff]", t):
+        return False
+    return True
+
+
+def _json_text_ok(text: str) -> bool:
+    """Quality gate for text pulled out of JSON-in-string plugin parameters.
+
+    Same idea as translatable_text but without the path/extension rejection:
+    JSON parameter values legitimately contain slashes and punctuation, so only
+    boilerplate, structural fragments, bare numbers, and letter-less strings are
+    dropped here. This is what keeps '[]', 'true', 'Plugin Parameters',
+    'Undefined' and 'READ THE HELP FILE' out of the candidate list.
+    """
+    t = text.strip()
+    if len(t) < 2:
+        return False
+    if t.lower() in _NON_TRANSLATABLE:
+        return False
+    if t.isdigit():
+        return False
+    if _STRUCTURAL_RE.match(t):
+        return False
+    # Some plugins wrap values/code in an extra quote layer; classify the core.
+    core = t
+    if len(core) >= 2 and core[0] == core[-1] and core[0] in "\"'":
+        core = core[1:-1].strip()
+    # JS eval/code fragments (e.g. "return 'Text';", "// comment", "const x = $dataY;")
+    # are setting expressions, not player-facing prose.
+    if core.startswith(("//", "/*", "*")):
+        return False
+    if re.match(r"^(return|function|var|let|const|if|for|while|switch|try|new|await|async)\b", core, re.I):
+        return False
+    if re.search(r"\b(?:TextManager|SceneManager|BattleManager|Graphics|Window_[A-Za-z]+)\b", core):
+        return False
+    if re.search(r"\$data|\$plugins|\$game|\$message|\barguments\s*\[|\bparseInt\s*\(|=>|\bthis\s*[.\[]|\bfunction\s*\(", core):
+        return False
+    # A lone control code/placeholder like \P[1] or \c[5] is not prose.
+    if re.fullmatch(r"\\[A-Za-z]+(?:\[\d+\])?", core):
+        return False
     if not re.search(r"[A-Za-z\u3040-\u30ff\u4e00-\u9fff\u0400-\u04ff]", t):
         return False
     return True
@@ -174,60 +225,167 @@ def _is_json_param(param_name: str, value: str) -> bool:
     return False
 
 
-def _extract_json_texts_from_obj(obj, path_prefix=""):
+# Key name substrings (lowercased) that indicate player-facing text.
+_KEY_SUBSTRINGS = ("text", "texts", "value", "desc", "description", "label",
+                   "title", "message", "content", "hint", "tooltip")
+
+# RPG Maker MZ struct value suffixes used by VisuStella-style plugins. The
+# suffix declares the value's type: text-bearing containers are
+# struct/arraystruct (JSON-in-string objects) and arrayjson (arrays of
+# JSON-encoded strings); the rest are numbers, code or identifier slots.
+_STRUCT_TYPE_RE = re.compile(
+    r":(arraystruct|struct|arrayjson|arraystr|json|str|num|eval|func|bool|arraynum)$",
+    re.I,
+)
+# Struct value types that never hold player-facing prose.
+_NON_TEXT_STRUCT_TYPES = {"num", "eval", "func", "bool", "arraynum", "arraystr"}
+# Quest-data field base names (type suffix stripped) that are player-facing.
+_QUEST_TEXT_KEYS = {
+    "categoryname", "title", "difficulty", "from", "location", "description",
+    "objectives", "rewards", "subtext", "quotes", "header", "footer",
+}
+
+
+def _struct_type(key: str):
+    m = _STRUCT_TYPE_RE.search(key)
+    return m.group(1).lower() if m else None
+
+
+def _is_translatable_key(key: str) -> bool:
+    kl = key.lower()
+    if any(sub in kl for sub in _KEY_SUBSTRINGS):
+        return True
+    stype = _struct_type(key)
+    base = key.rsplit(":", 1)[0].lower() if stype else kl
+    return base in _QUEST_TEXT_KEYS
+
+
+def _loads_json(value):
+    try:
+        return json.loads(value)
+    except Exception:
+        return None
+
+
+def _extract_json_texts_from_obj(obj, path_prefix="", depth=0):
+    """Walk parsed JSON and collect player-facing text with resolvable paths.
+
+    Struct-type aware: ``:struct``/``:arraystruct`` values are JSON strings and
+    are parsed and recursed into; ``:arrayjson`` values are arrays of
+    JSON-encoded strings (each element is one text slot); ``:num``/``:eval``/
+    ``:func``/``:bool``/``:arraynum``/``:arraystr`` values are settings, code
+    or identifier lists and are never offered. Paths use the grammar ``[i]``
+    and ``.key`` (root dict keys bare) so write-back can resolve them — see
+    ``modules/pluginscan._parse_json_path``.
+    """
+    if depth > 6:
+        return []
     results = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k.lower() == "text" and isinstance(v, str) and v.strip():
-                results.append({"path": f"{path_prefix}.{k}" if path_prefix else k, "text": v})
-            elif isinstance(v, (dict, list)):
-                results.extend(_extract_json_texts_from_obj(v, f"{path_prefix}.{k}" if path_prefix else k))
+            kl = k.lower()
+            if "texture" in kl:
+                continue
+            child = f"{path_prefix}.{k}" if path_prefix else k
+            stype = _struct_type(k)
+            if stype in ("arraystruct", "struct") and isinstance(v, str):
+                # Nested struct/arraystruct: the value is a JSON string.
+                inner = _loads_json(v)
+                if inner is not None:
+                    results.extend(_extract_json_texts_from_obj(inner, child, depth + 1))
+                continue
+            if stype == "arrayjson" and isinstance(v, str):
+                # Array of JSON-encoded strings (multi-line text slots).
+                arr = _loads_json(v)
+                if isinstance(arr, list):
+                    for i, item in enumerate(arr):
+                        if not isinstance(item, str):
+                            continue
+                        txt = item
+                        deeper = _loads_json(item)
+                        if isinstance(deeper, str):
+                            txt = deeper
+                        if _json_text_ok(txt):
+                            results.append({"path": f"{child}[{i}]", "text": txt})
+                continue
+            if stype in _NON_TEXT_STRUCT_TYPES:
+                continue
+            if _is_translatable_key(k):
+                if isinstance(v, str):
+                    if _json_text_ok(v):
+                        results.append({"path": child, "text": v})
+                elif isinstance(v, list):
+                    for i, item in enumerate(v):
+                        if isinstance(item, str):
+                            if _json_text_ok(item):
+                                results.append({"path": f"{child}[{i}]", "text": item})
+                        elif isinstance(item, (dict, list)):
+                            results.extend(_extract_json_texts_from_obj(
+                                item, f"{child}[{i}]", depth + 1))
+                elif isinstance(v, dict):
+                    results.extend(_extract_json_texts_from_obj(v, child, depth + 1))
+            else:
+                if isinstance(v, (dict, list)):
+                    results.extend(_extract_json_texts_from_obj(v, child, depth + 1))
     elif isinstance(obj, list):
         for i, item in enumerate(obj):
-            results.extend(_extract_json_texts_from_obj(item, f"{path_prefix}[{i}]" if path_prefix else f"[{i}]"))
+            if isinstance(item, str):
+                # String-wrapped JSON container (e.g. arraystruct elements).
+                inner = _loads_json(item)
+                if isinstance(inner, (dict, list)):
+                    results.extend(_extract_json_texts_from_obj(
+                        inner, f"{path_prefix}[{i}]", depth + 1))
+                continue
+            results.extend(_extract_json_texts_from_obj(
+                item, f"{path_prefix}[{i}]", depth + 1))
     return results
 
 
 def _extract_json_param_texts(value: str, plugin_name: str, param_name: str) -> list:
-    import json
-    try:
-        data = json.loads(value)
-    except Exception:
+    data = _loads_json(value)
+    if data is None:
         return []
     items = []
+    def _should_skip(jp: str, txt: str) -> bool:
+        jpl = (jp or "").lower()
+        # Skip titleX, titleY, commandText fields (usually coords/commands, not user text)
+        if "titlex" in jpl or "titley" in jpl or "commandtext" in jpl:
+            return True
+        # Skip obvious code expressions
+        if "TooltipManager." in txt or "vocab(" in txt:
+            return True
+        return False
     if isinstance(data, list):
         for i, el in enumerate(data):
             if isinstance(el, str):
-                try:
-                    inner = json.loads(el)
-                    inner_texts = _extract_json_texts_from_obj(inner, "")
-                    for it in inner_texts:
-                        items.append({
-                            "kind": "param_json_text",
-                            "text": it["text"],
-                            "json_path": f"arrayStr[{i}].{it['path']}" if it["path"] else f"arrayStr[{i}]",
-                            "plugin": plugin_name,
-                            "param": param_name,
-                        })
-                except Exception:
-                    pass
-            elif isinstance(el, dict):
-                inner_texts = _extract_json_texts_from_obj(el, "")
-                for it in inner_texts:
-                    items.append({
-                        "kind": "param_json_text",
-                        "text": it["text"],
-                        "json_path": f"[{i}].{it['path']}" if it["path"] else f"[{i}]",
-                        "plugin": plugin_name,
-                        "param": param_name,
-                    })
+                inner = _loads_json(el)
+                if not isinstance(inner, (dict, list)):
+                    continue
+                source_texts = _extract_json_texts_from_obj(inner, f"[{i}]")
+            elif isinstance(el, (dict, list)):
+                source_texts = _extract_json_texts_from_obj(el, f"[{i}]")
+            else:
+                continue
+            for it in source_texts:
+                jp = it.get("path", "")
+                if _should_skip(jp, it["text"]):
+                    continue
+                items.append({
+                    "kind": "param_json_text",
+                    "text": it["text"],
+                    "json_path": jp,
+                    "plugin": plugin_name,
+                    "param": param_name,
+                })
     elif isinstance(data, dict):
-        inner_texts = _extract_json_texts_from_obj(data, "")
-        for it in inner_texts:
+        for it in _extract_json_texts_from_obj(data, ""):
+            jp = it.get("path", "")
+            if _should_skip(jp, it["text"]):
+                continue
             items.append({
                 "kind": "param_json_text",
                 "text": it["text"],
-                "json_path": it["path"],
+                "json_path": jp,
                 "plugin": plugin_name,
                 "param": param_name,
             })

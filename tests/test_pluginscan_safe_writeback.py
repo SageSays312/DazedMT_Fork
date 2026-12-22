@@ -58,6 +58,180 @@ var $plugins = [{
 """
 
 
+def _build_questsystem_plugins_js() -> str:
+    """plugins.js fixture shaped like VisuMZ_2_QuestSystem parameters.
+
+    Mirrors the real struct nesting: Categories:arraystruct -> string-wrapped
+    category objects -> Quests:arraystruct -> string-wrapped quest objects with
+    :str text fields, :arrayjson double-encoded text arrays and :func/:arraynum
+    code/number slots that must never be offered for translation.
+    """
+    quest = {
+        "Key:str": "EscapeQuest1",
+        "Header": "",
+        "Title:str": "The escape",
+        "Difficulty:str": "Easy Peasy",
+        "From:str": "Ariana",
+        "Location:str": "Prison tower",
+        "Description:arrayjson": json.dumps([json.dumps("Escape from the prison tower!")]),
+        "Objectives:arrayjson": json.dumps([
+            json.dumps("Get out the cell!"),
+            json.dumps("Get your cloths!")]),
+        "VisibleObjectives:arraynum": json.dumps(["1"]),
+        "Rewards:arrayjson": json.dumps([json.dumps("\\i[176]Potion x5")]),
+        "Subtext:arrayjson": json.dumps([]),
+        "Quotes:arrayjson": json.dumps([]),
+        "JavaScript": "",
+        "OnLoadQuestJS:func": json.dumps("// Insert JavaScript code here."),
+    }
+    category = {
+        "CategoryName:str": "World",
+        "Quests:arraystruct": json.dumps([json.dumps(quest)]),
+    }
+    params = {
+        "BreakHead": "==========",
+        "General:struct": json.dumps({
+            "CommandWindow_Known_Text:str": "Available",
+            "KnownQuests:arraystr": json.dumps(["Welcome", "Example"]),
+        }),
+        "Categories:arraystruct": json.dumps([json.dumps(category)]),
+    }
+    return ("var $plugins = [{\n"
+            '  "name": "VisuMZ_2_QuestSystem",\n'
+            '  "status": true,\n'
+            '  "description": "",\n'
+            '  "parameters": ' + json.dumps(params, indent=2) + "\n}];\n")
+
+
+def _questsystem_game(td: str, plugins_js_text: str) -> Path:
+    game = Path(td)
+    plugins = game / "www" / "js" / "plugins"
+    plugins.mkdir(parents=True)
+    (plugins / "VisuMZ_2_QuestSystem.js").write_text("var _qs = 1;\n", encoding="utf-8")
+    (plugins.parent / "plugins.js").write_text(plugins_js_text, encoding="utf-8")
+    return game
+
+
+class TestQuestSystemParamJson(unittest.TestCase):
+    """VisuMZ_2_QuestSystem-style nested JSON parameters: extraction + rebuild."""
+
+    def test_scan_extracts_nested_quest_texts_and_skips_id_code_slots(self):
+        with tempfile.TemporaryDirectory() as td:
+            game = _questsystem_game(td, _build_questsystem_plugins_js())
+            report = scanner.scan(game)
+
+        by_path = {c["json_path"]: c["text"]
+                   for c in report["param_candidates"]
+                   if c["kind"] == "param_json_text"}
+        # Quest texts at every nesting level are found.
+        self.assertEqual(by_path.get("[0].CategoryName:str"), "World")
+        self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Title:str"), "The escape")
+        self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Difficulty:str"), "Easy Peasy")
+        self.assertEqual(by_path.get("[0].Quests:arraystruct[0].From:str"), "Ariana")
+        self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Location:str"), "Prison tower")
+        self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Description:arrayjson[0]"),
+                         "Escape from the prison tower!")
+        self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Objectives:arrayjson[0]"),
+                         "Get out the cell!")
+        self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Objectives:arrayjson[1]"),
+                         "Get your cloths!")
+        self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Rewards:arrayjson[0]"),
+                         "\\i[176]Potion x5")
+        # Plain struct parameters keep working (root-level bare-key paths).
+        self.assertEqual(by_path.get("CommandWindow_Known_Text:str"), "Available")
+        texts = set(by_path.values())
+        # Identifier, code and number slots are never offered.
+        self.assertNotIn("EscapeQuest1", texts)                    # Key:str
+        self.assertNotIn("Welcome", texts)                         # KnownQuests:arraystr
+        self.assertNotIn("Example", texts)                         # KnownQuests:arraystr
+        self.assertNotIn("// Insert JavaScript code here.", texts)  # :func
+        self.assertNotIn("1", texts)                               # :arraynum
+        # Every path must be resolvable by the write-back grammar.
+        for jp in by_path:
+            self.assertTrue(pluginscan._parse_json_path(jp), jp)
+
+    def test_translate_selected_rebuilds_nested_json_param_in_place(self):
+        def fake_translate_many(values, filename="plugin"):
+            return (["RU " + v for v in values], len(values), len(values))
+
+        original = _build_questsystem_plugins_js()
+        with tempfile.TemporaryDirectory() as td:
+            game = _questsystem_game(td, original)
+            selected = [c for c in scanner.scan(game)["param_candidates"]
+                        if c["kind"] == "param_json_text"]
+            self.assertGreaterEqual(len(selected), 10)
+            plugins = game / "www" / "js" / "plugins"
+            pluginscan.copy_in(game, plugins, ["plugins.js"])
+            with patch.object(pluginscan, "translate_texts", fake_translate_many):
+                result = pluginscan.translate_selected(game, selected)
+
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(result["translated"], len(selected))
+            self.assertEqual(result["skipped"], 0)
+
+            out_path = (game / pluginscan.WORKSPACE / pluginscan.OUT_DIR / "plugins.js")
+            out = out_path.read_text(encoding="utf-8")
+            ok, err = pluginscan._js_valid(out)
+            self.assertTrue(ok, err)
+
+            # Identifiers, symbol lists and code slots stay untouched.
+            self.assertIn("EscapeQuest1", out)
+            self.assertNotIn("RU EscapeQuest1", out)
+            self.assertIn("Welcome", out)
+            self.assertNotIn("RU Welcome", out)
+            self.assertIn("// Insert JavaScript code here.", out)
+            self.assertNotIn("RU //", out)
+
+            # Backup keeps the original bytes.
+            backup = (game / pluginscan.WORKSPACE / pluginscan.OUT_DIR
+                      / "plugins.js.orig")
+            self.assertTrue(backup.exists())
+            self.assertEqual(backup.read_text(encoding="utf-8"), original)
+
+            # Re-scan the rebuilt file: every translated text sits at its own
+            # JSON path; untranslated slots keep their original values.
+            with tempfile.TemporaryDirectory() as td2:
+                game2 = _questsystem_game(td2, out)
+                by_path = {c["json_path"]: c["text"]
+                           for c in scanner.scan(game2)["param_candidates"]
+                           if c["kind"] == "param_json_text"}
+            self.assertEqual(by_path.get("[0].CategoryName:str"), "RU World")
+            self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Title:str"),
+                             "RU The escape")
+            self.assertEqual(by_path.get("[0].Quests:arraystruct[0].From:str"), "RU Ariana")
+            self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Description:arrayjson[0]"),
+                             "RU Escape from the prison tower!")
+            self.assertEqual(by_path.get("[0].Quests:arraystruct[0].Objectives:arrayjson[1]"),
+                             "RU Get your cloths!")
+            self.assertEqual(by_path.get("CommandWindow_Known_Text:str"), "RU Available")
+
+    def test_translate_selected_partial_selection_changes_only_selected_paths(self):
+        def fake_translate_many(values, filename="plugin"):
+            return (["RU " + v for v in values], len(values), len(values))
+
+        with tempfile.TemporaryDirectory() as td:
+            game = _questsystem_game(td, _build_questsystem_plugins_js())
+            selected = [c for c in scanner.scan(game)["param_candidates"]
+                        if str(c.get("json_path", "")).endswith(".Title:str")]
+            self.assertEqual(len(selected), 1)
+            plugins = game / "www" / "js" / "plugins"
+            pluginscan.copy_in(game, plugins, ["plugins.js"])
+            with patch.object(pluginscan, "translate_texts", fake_translate_many):
+                result = pluginscan.translate_selected(game, selected)
+
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(result["translated"], 1)
+            out = (game / pluginscan.WORKSPACE / pluginscan.OUT_DIR
+                   / "plugins.js").read_text(encoding="utf-8")
+            ok, err = pluginscan._js_valid(out)
+            self.assertTrue(ok, err)
+            # Only the selected title changed; sibling quest texts are intact.
+            self.assertIn("RU The escape", out)
+            self.assertNotIn("RU Get out the cell!", out)
+            self.assertIn("Get out the cell!", out)
+            self.assertIn("Escape from the prison tower!", out)
+
+
 class TestPluginScanWriteBack(unittest.TestCase):
     def test_rebuilds_multiline_header_field_without_losing_tag_lines(self):
         text = PLUGIN
