@@ -67,3 +67,6 @@ Thumbs.db
 
 # IDE settings (local only)
 .idea/
+
+# Generated plugin-translation output (game working artifacts, not tool source)
+game_plaguins_tr/
