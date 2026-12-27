@@ -796,6 +796,7 @@ class WolfBundledOnlyTests(unittest.TestCase):
             with patch("util.wolfdawn.bundled_binary_path", return_value=wolf):
                 self.assertEqual(ensure_wolf_binary(), wolf)
 
+    @unittest.skipIf(os.name == "nt", "POSIX executable bit is not present on Windows")
     def test_ensure_wolf_binary_makes_bundled_copy_executable(self):
         with tempfile.TemporaryDirectory() as raw:
             wolf = Path(raw) / "wolf"

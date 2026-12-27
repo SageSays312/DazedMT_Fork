@@ -2165,7 +2165,11 @@ def import_run_archive(
         for candidate in candidates:
             if not isinstance(candidate, dict):
                 raise ValueError("Evaluation archive candidate is invalid")
-            result_name = str(candidate.get("result_file") or "")
+            # Archives may carry result_file with the creating platform's
+            # separators (str(Path) yields backslashes on Windows); the archive
+            # convention and zip member names are POSIX, so normalize before the
+            # PurePosixPath safety check (".." rejection still applies).
+            result_name = str(candidate.get("result_file") or "").replace(chr(92), "/")
             if not result_name:
                 continue
             result_path = PurePosixPath(result_name)
@@ -2478,7 +2482,10 @@ def _complete_candidate(
     )
     candidate["api_status"] = "completed"
     candidate["completed_at"] = _utc_now()
-    candidate["result_file"] = str(result_path.relative_to(root))
+    # Store the archive-internal path with POSIX separators on every platform:
+    # str() yields backslashes on Windows, which the importer's PurePosixPath
+    # check (results/<file>.json) then rejects as unsafe, breaking round-trips.
+    candidate["result_file"] = result_path.relative_to(root).as_posix()
     candidate["summary"] = summary
     if candidate["status"] == "failed":
         candidate["failure_reason"] = _no_successes_reason(summary)

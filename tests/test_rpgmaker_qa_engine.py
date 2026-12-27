@@ -836,7 +836,7 @@ class RPGMakerQAEngineTests(unittest.TestCase):
 
         updated_raw = (self.data / "Items.json").read_bytes()
         self.assertTrue(updated_raw.startswith(b"\xef\xbb\xbf"))
-        updated_text = updated_raw.decode("utf-8-sig")
+        updated_text = updated_raw.decode("utf-8-sig").replace(chr(13) + chr(10), chr(10))
         updated = json.loads(updated_text)
         self.assertEqual(updated[1]["description"], verbose_correction)
         self.assertEqual(updated[1]["_original"]["description"], actionable_source)

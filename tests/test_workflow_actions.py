@@ -61,9 +61,9 @@ class WorkflowActionWiringTests(unittest.TestCase):
             (1, "browse_plugins_js", {"tooltip": "Choose the plugins.js file"}),
             (1, "run_prettier", {"text": "Format plugins.js"}),
             (1, "run_gameupdate", {"text": "Install GameUpdate"}),
-            (2, "add_embedded_reference_game", {"text": "+ Add DazedTL translation"}),
-            (2, "add_paired_reference_game", {"text": "+ Add Japanese / English pair"}),
-            (2, "remove_reference_game", {"text": "− Remove"}),
+            (2, "add_embedded_reference_game", {"text": "+  Add DazedTL translation"}),
+            (2, "add_paired_reference_game", {"text": "+  Add Japanese / English pair"}),
+            (2, "remove_reference_game", {"text": "−  Remove"}),
             (2, "build_reference_matches", {"text": "Build exact matches"}),
             (2, "run_parse_speakers", {"text": "1  Collect names"}),
             (2, "copy_project_setup_prompt", {"text": "2  Copy setup instructions"}),
@@ -214,7 +214,7 @@ class WorkflowHandlerContractTests(unittest.TestCase):
         self.assertEqual(qa_worker.args[:3], (
             str(game.resolve()), str(data.resolve()), "database"
         ))
-        self.assertTrue(qa_worker.args[3].endswith("log/rpgmaker_qa"))
+        self.assertTrue(qa_worker.args[3].replace(chr(92), "/").endswith("log/rpgmaker_qa"))
         task_dir = self.harness.root / "qa-task"
         task_dir.mkdir()
         (task_dir / "README.md").write_text(

@@ -148,6 +148,7 @@ class ApiKeyVaultTests(unittest.TestCase):
             api_keys.get_endpoint("A", self.vault_path), "https://api.a.test/v1"
         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX restrictive file mode (chmod 0600) is not enforced on Windows")
     def test_save_writes_json_and_restrictive_mode(self):
         api_keys.upsert_key("X", "sk-x", path=self.vault_path)
         data = json.loads(self.vault_path.read_text(encoding="utf-8"))

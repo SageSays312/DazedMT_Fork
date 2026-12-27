@@ -1,3 +1,4 @@
+import os
 import tempfile
 import unittest
 from io import BytesIO
@@ -145,6 +146,7 @@ class GenericImageManagerTests(unittest.TestCase):
         self.assertIn("not a valid PNG", result.errors[0])
         self.assertEqual(self.source.read_bytes(), original)
 
+    @unittest.skipIf(os.name == "nt", "case-only asset collision requires a case-sensitive filesystem")
     def test_case_only_asset_collision_is_rejected(self):
         self.images.joinpath("Menu.png").write_bytes(png_bytes("blue"))
 

@@ -28,7 +28,7 @@ class PluginInstallerRegistryTests(unittest.TestCase):
     def _game(self, root: Path, registry: str, engine: str = "MZ") -> Path:
         js = root.joinpath("www", "js") if engine == "MV" else root / "js"
         js.joinpath("plugins").mkdir(parents=True)
-        js.joinpath("plugins.js").write_text(registry, encoding="utf-8")
+        js.joinpath("plugins.js").write_bytes(registry.encode("utf-8"))
         return root
 
     def test_both_plugins_install_into_empty_registry_and_uninstall_cleanly(self):

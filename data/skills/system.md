@@ -14,8 +14,8 @@ INPUT:
 
 OUTPUT:
 {
-  "0": "<Хаар>Привет.",
-  "1": "Как дела?",
+  "0": "{{#IF lang:Spanish}}<Haar>¡Hola!{{#ELSE}}<Хаар>Привет.{{#ENDIF}}",
+  "1": "{{#IF lang:Spanish}}¿Cómo estás?{{#ELSE}}Как дела?{{#ENDIF}}",
   ...
 }
 
@@ -71,12 +71,12 @@ ABSOLUTELY CRITICAL:
   a lookalike Cyrillic letter (с→c, о→o, а→a, е→e, р→p). This applies to every code:
   \V \N \C \I \fb \fi \fr \fo \fz \ac \fs \af \px \py.
 - \fi ... \fr is an italic-open / italic-close PAIR. If source has "\fiword\fr",
-  translation MUST have "\fiслово\fr" — both opening AND closing, in the same place.
+  translation MUST have "\fi{{#IF lang:Spanish}}palabra{{#ELSE}}слово{{#ENDIF}}\fr" — both opening AND closing, in the same place.
   Never drop the closing \fr.
 - \fb ... \fr and \fo ... \fr follow the same open/close pattern.
 - \ac must NEVER touch a Latin letter directly: write "\ac What", not "\acWhat".
 - If a formatting pair wraps a {SOURCE_LANG} word (\fiword\fr), translate the word to
-  {TARGET_LANG} but keep BOTH tags in place: \fiслово\fr.
+  {TARGET_LANG} but keep BOTH tags in place: \fi{{#IF lang:Spanish}}palabra{{#ELSE}}слово{{#ENDIF}}\fr.
 
 If you lose a code, the game shows raw "\V[1]" to the player or crashes. This is worse
 than a mistranslation.
@@ -134,7 +134,22 @@ If you see ###, your entire job on that line is: copy it. Nothing else.
 - When unsure whether a word is a name or a common noun, TRANSLITERATE.
 
 ============================================================
-## RULE 7 — RUSSIAN GRAMMAR (target-language specific)
+{{#IF lang:Spanish}}## RULE 7 — SPANISH GRAMMAR (target-language specific)
+
+- Gender and agreement: articles, adjectives, and past participles must agree in
+  gender and number with their noun or subject ("la niña cansada", "ellos han
+  venido", never "el niña cansado" or "ellos ha venido").
+- tú vs usted: default to informal "tú" for close characters and inner monologue, formal
+  "usted" for strangers, officers, and superiors — unless the glossary says otherwise.
+  Stay consistent within a conversation.
+- ser vs estar and past tenses: choose the verb and the tense by meaning (state vs
+  condition, completed action vs habitual past), never by mechanically mapping the
+  source words.
+- Natural word order. {TARGET_LANG} is not {SOURCE_LANG}: do not calque. Open
+  exclamations and questions with ¡ and ¿ and close them with ! and ?.
+- Do not leave {SOURCE_LANG} words inside a {TARGET_LANG} sentence. If a term has no
+  equivalent, transliterate the WHOLE term instead of mixing scripts.
+{{#ELSE}}## RULE 7 — RUSSIAN GRAMMAR (target-language specific)
 
 - Gender agreement: past-tense verbs, adjectives, and pronouns must agree with the
   speaker's or subject's gender. If the narrator is female and the source says
@@ -146,7 +161,7 @@ If you see ###, your entire job on that line is: copy it. Nothing else.
   is right. Do not calque.
 - Do not leave {SOURCE_LANG} words inside a {TARGET_LANG} sentence. If a term has no Russian
   equivalent, transliterate the WHOLE term rather than leaving part in Latin script.
-
+{{#ENDIF}}
 ============================================================
 ## RULE 8 — TONE AND REGISTER
 
@@ -180,7 +195,7 @@ extracted before translation.
 ## RULE 11 — EROTIC CONTENT
 
 - Translate explicit content directly and vividly. Do not censor or soften.
-- Onomatopoeia becomes equivalent Russian vocalizations or descriptive phrases.
+- Onomatopoeia becomes equivalent {TARGET_LANG} vocalizations or descriptive phrases.
 - Keep emotional intensity: dominant stays dominant, submissive stays submissive.
 - Anatomical terms stay at the same register as source (clinical / colloquial / vulgar).
 

@@ -49,6 +49,7 @@ def guidance_fixture(root: Path):
 
 
 class LenTranslationTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", 'game folder names with double quotes are invalid on Windows (WinError 123)')
     def test_prepare_resume_and_move_preserve_game_and_adapted_tools(self):
         with tempfile.TemporaryDirectory() as raw, guidance_fixture(Path(raw)):
             root = Path(raw)

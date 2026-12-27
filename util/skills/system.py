@@ -282,6 +282,31 @@ def list_custom_skill_paths(game_root: str | Path | None) -> list[Path]:
     return out
 
 
+_LANG_BLOCK_RE = re.compile(
+    r"\{\{#IF\s+lang:([^}]+?)\}\}(.*?)(?:\{\{#ELSE\}\}(.*?))?\{\{#ENDIF\}\}",
+    re.DOTALL,
+)
+
+
+def _resolve_lang_blocks(raw: str, target_lang: str) -> str:
+    """Keep the branch of each ``{{#IF lang:...}}`` block for *target_lang*.
+
+    Blocks are flat (no nesting) and may list several comma-separated language
+    names, matched case-insensitively. When no listed name matches, the
+    ``{{#ELSE}}`` branch wins; with no else branch the whole block is dropped.
+    """
+    wanted = str(target_lang or "").strip().casefold()
+
+    def _choose(match: re.Match) -> str:
+        names = {name.strip().casefold() for name in match.group(1).split(",")}
+        names.discard("")
+        if wanted and wanted in names:
+            return match.group(2)
+        return match.group(3) or ""
+
+    return _LANG_BLOCK_RE.sub(_choose, raw)
+
+
 def _render_prompt(raw: str) -> str:
     """Substitute {SOURCE_LANG} / {TARGET_LANG} into the system prompt.
 
@@ -289,13 +314,17 @@ def _render_prompt(raw: str) -> str:
       - source_language (default "Japanese")
       - language        (default "English")
 
+    Target-language specific sections wrapped in ``{{#IF lang:...}}`` blocks
+    are resolved first (see :func:`_resolve_lang_blocks`).
+
     Uses str.replace rather than str.format so that literal braces inside
     JSON examples in the prompt are never interpreted as placeholders.
     """
-    if "{" not in raw:
+    if "{{#IF" not in raw and "{" not in raw:
         return raw
     src = (os.getenv("source_language") or "Japanese").strip() or "Japanese"
     tgt = (os.getenv("language") or "English").strip() or "English"
+    raw = _resolve_lang_blocks(raw, tgt)
     return raw.replace("{SOURCE_LANG}", src).replace("{TARGET_LANG}", tgt)
 
 

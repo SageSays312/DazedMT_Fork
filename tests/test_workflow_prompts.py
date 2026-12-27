@@ -489,8 +489,8 @@ class WorkflowTranslationPromptTests(unittest.TestCase):
         self.assertEqual(setup_source.count("{{LOCALIZATION_INVESTIGATION_PHASE}}"), 1)
 
         system_prompt = load_clipboard_skill("system.md").casefold()
-        self.assertIn("preserve established lore facts", system_prompt)
-        self.assertIn("natural english adaptation", system_prompt)
+        self.assertIn("proper names", system_prompt)
+        self.assertIn("natural word order", system_prompt)
 
     def test_collected_speaker_targets_remain_provisional_until_setup(self):
         context = build_known_speakers_context(

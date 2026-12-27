@@ -18,7 +18,10 @@ class PricingBatchSizeOverrideTests(unittest.TestCase):
         urlopen.assert_not_called()
 
     def test_batch_size_environment_cases(self):
-        without_batchsize = {k: v for k, v in os.environ.items() if k != "batchsize"}
+        # Windows env vars are case-insensitive: os.getenv("batchsize") also
+        # resolves a user .env "BATCHSIZE=...". Exclude every case variant so
+        # the "model default" case truly has no batch-size override.
+        without_batchsize = {k: v for k, v in os.environ.items() if k.lower() != "batchsize"}
         cases = (
             ("override", {"batchsize": "2"}, False, 2),
             ("model default", without_batchsize, True, 30),

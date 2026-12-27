@@ -1574,13 +1574,19 @@ class DazedMTLGUI(QMainWindow):
             font_scale = config.get("font_scale", 1.0)
             if self._applied_font_scale != float(font_scale):
                 self.apply_font_scaling(font_scale)
-            for tab in (self.translation_tab, self.workflow_tab, self.wolf_workflow_tab):
+            for tab in (self.translation_tab, self.workflow_tab, self.wolf_workflow_tab,
+                        getattr(self, "scan_plugins_tab", None)):
+                if tab is None:
+                    continue
                 refresh_mode = getattr(tab, "refresh_default_translation_mode", None)
                 if callable(refresh_mode):
                     refresh_mode()
                 refresh_widths = getattr(tab, "refresh_wrap_widths_from_env", None)
                 if callable(refresh_widths):
                     refresh_widths()
+                refresh_cfg = getattr(tab, "refresh_from_config", None)
+                if callable(refresh_cfg):
+                    refresh_cfg()
             if hasattr(self, "evaluation_tab"):
                 self.evaluation_tab._refresh_keys()
         except Exception as e:

@@ -1988,6 +1988,10 @@ class TranslationTab(QWidget):
         # failed preflight does not lose the return path.
         self._pending_workflow_return = None
         self._active_workflow_return = None
+        # Plugin translation runs are driven from the Scan Plugins tab and reuse
+        # this tab's run view; _plugin_run_stop cancels their worker.
+        self._plugin_run_active = False
+        self._plugin_run_stop = None
         # Totals widget reference
         self.totals_widget = None
         self._batch_active = False
@@ -5726,8 +5730,171 @@ class TranslationTab(QWidget):
         except Exception:
             pass
             
+    # ── Plugin translation runs (driven from the Scan Plugins tab) ─────────
+    # The Scan Plugins tab owns its own worker; these methods let it reuse the
+    # run view (Files table + translation log) so a plugin run looks exactly
+    # like a dialog-translation run instead of a bare progress bar.
+
+    def begin_plugin_translation_run(self, filenames):
+        """Take over the run view for a plugin translation run.
+
+        Returns True when the run view now shows the plugin run. Returns False
+        (changing nothing) when a dialog run is already active or another plugin
+        run is in progress.
+        """
+        worker = getattr(self, "translation_worker", None)
+        if worker is not None and worker.isRunning():
+            return False
+        if getattr(self, "_plugin_run_active", False):
+            return False
+        self._plugin_run_active = True
+        self._plugin_run_stop = None
+        # Stop tailing any previous run's log file so only plugin lines show.
+        try:
+            self.translation_log_viewer.stop_tail()
+        except Exception:
+            pass
+        try:
+            self.translation_log_viewer.clear_log()
+        except Exception:
+            pass
+
+        # Same initialization as a dialog run (start_translation).
+        self.file_stack.setCurrentIndex(1)
+        if self.file_card.title_label is not None:
+            self.file_card.title_label.setText("Plugin translation progress")
+        self._set_activity_visible(True)
+        try:
+            self.progress_list.clear()
+        except Exception:
+            pass
+        self.file_progress_items.clear()
+        if hasattr(self, "progress_table"):
+            self.progress_table.setRowCount(0)
+        if hasattr(self, "progress_files_summary"):
+            self.progress_files_summary.setText("No files in this run.")
+        for filename in filenames:
+            self.create_progress_item(filename)
+
+        self.translate_button.setVisible(True)
+        self.translate_button.setEnabled(False)
+        self.translate_button.setText("Plugin run in progress…")
+        self.stop_button.setVisible(True)
+        self.reset_view_button.setVisible(False)
+        self.return_to_workflow_button.setVisible(False)
+        try:
+            self.open_translations_button.setVisible(False)
+        except Exception:
+            pass
+        try:
+            self.sync_export_button.setVisible(False)
+        except Exception:
+            pass
+        try:
+            self.totals_input_tokens = 0
+            self.totals_output_tokens = 0
+            self.totals_tokens_label.setText("Tokens: 0 in / 0 out")
+            self.totals_time_label.setText("Time: 0.0s")
+            self.totals_mismatch_label.setText("")
+            self.totals_mismatch_label.setVisible(False)
+            self.totals_widget.setVisible(True)
+        except Exception:
+            pass
+        self.append_plugin_log(
+            f"[pluginscan] run started: {len(filenames)} file(s)")
+        return True
+
+    def update_plugin_file_row(self, filename, status, detail=""):
+        """Update one Files-table row of the active plugin run."""
+        if not getattr(self, "_plugin_run_active", False):
+            return
+        colors = {
+            "Waiting": "#888888",
+            "Translating": "#4da6ff",
+            "Done": "#2ecc71",
+            "Failed": "#e74c3c",
+            "Skipped": "#f39c12",
+            "Cancelled": "#f39c12",
+        }
+        try:
+            self._set_progress_row(
+                filename, status=status,
+                status_color=colors.get(status, "#cccccc"),
+                progress=detail or None,
+            )
+        except Exception:
+            pass
+
+    def append_plugin_log(self, message):
+        """Append one line to the run log of the active plugin run."""
+        if not getattr(self, "_plugin_run_active", False):
+            return
+        try:
+            self.translation_log_viewer.append_log_message(str(message))
+        except Exception:
+            pass
+
+    def finish_plugin_translation_run(self, result=None, error="",
+                                      cancelled=False):
+        """Finalize the run view after a plugin run ended."""
+        if not getattr(self, "_plugin_run_active", False):
+            return
+        # Rows that never received a final event (cancelled/failed mid-file)
+        # get one while the run is still marked active.
+        if cancelled:
+            final_status = "Cancelled"
+        elif error:
+            final_status = "Failed"
+        else:
+            final_status = "Skipped"
+        for filename, meta in list(
+            (getattr(self, "file_progress_items", {}) or {}).items()
+        ):
+            st = (meta.get("status_text") or "Waiting").split(" ")[0]
+            if st in ("Translating", "Waiting"):
+                self.update_plugin_file_row(filename, final_status, error or "")
+        if result:
+            try:
+                tokens = result.get("tokens") or [0, 0]
+                self.totals_tokens_label.setText(
+                    f"Tokens: {tokens[0]} in / {tokens[1]} out")
+            except Exception:
+                pass
+            self.append_plugin_log(
+                f"[pluginscan] run finished: {result.get('translated', 0)} "
+                f"translated, {result.get('skipped', 0)} skipped")
+        if error:
+            self.append_plugin_log(f"[pluginscan] run stopped: {error}")
+        # Clear the active flag only after the final log lines, which are
+        # guarded by it.
+        self._plugin_run_active = False
+        self._plugin_run_stop = None
+        try:
+            self.stop_button.setVisible(False)
+        except Exception:
+            pass
+        try:
+            self.translate_button.setText("Plugin run finished")
+        except Exception:
+            pass
+        try:
+            self.reset_view_button.setVisible(True)
+        except Exception:
+            pass
+
     def stop_translation(self):
         """Stop the translation process."""
+        if getattr(self, "_plugin_run_active", False):
+            # A plugin run owns the view; cancel its worker cooperatively.
+            self.append_plugin_log(
+                "[pluginscan] stop requested; finishing the current batch…")
+            cb = getattr(self, "_plugin_run_stop", None)
+            if callable(cb):
+                try:
+                    cb()
+                except Exception:
+                    pass
+            return
         estimate_run = self._is_estimate_run()
         if hasattr(self, 'translation_worker') and self.translation_worker.isRunning():
             self.translation_worker.stop()

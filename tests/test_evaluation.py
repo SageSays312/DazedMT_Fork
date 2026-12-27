@@ -931,8 +931,13 @@ class EvaluationManifestTests(unittest.TestCase):
         )
 
         self.assertEqual(openai_cost, 1.25)
-        self.assertEqual(anthropic_cost, 2.00)
-        self.assertEqual(anthropic_live_cost, 2.50)
+        # claude-sonnet-5's base rate is date-dependent (1.00 before
+        # 2026-09-01, 1.50 after), so derive the expectation from the current
+        # rate. Batch applies Anthropic's 1h cache-write premium (2x); live
+        # drops the batch discount (2x rate) then applies the 5m premium (1.25x).
+        sonnet_input = evaluation.pricing_for("claude-sonnet-5")["input"]
+        self.assertEqual(anthropic_cost, sonnet_input * 2.0)
+        self.assertEqual(anthropic_live_cost, sonnet_input * 2.0 * 1.25)
 
     def test_no_cache_baseline_reprices_all_input_at_base_rate(self):
         candidate = {

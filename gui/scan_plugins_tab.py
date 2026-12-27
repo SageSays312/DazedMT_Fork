@@ -9,7 +9,8 @@ from pathlib import Path
 from PyQt5.QtCore import QSettings, QThread, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
-    QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QHeaderView,
+    QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui.ui_components import PageHeader
@@ -29,7 +30,16 @@ class _TranslationCancelled(Exception):
 class _TranslateWorker(QThread):
     """Translate selected plugin strings without freezing the GUI."""
 
+    # Cancellation is cooperative (checked between batches in report()); let
+    # app shutdown wait for the in-flight provider call to unwind instead of
+    # terminate()ing a live Python thread.
+    _graceful_shutdown_only = True
+
     progress = pyqtSignal(int, int, str)
+    # Per-file status (filename, status, detail) and debug log lines, so the
+    # run can be displayed in the Translation tab's run view like dialog runs.
+    file_event = pyqtSignal(str, str, str)
+    log_line = pyqtSignal(str)
     done = pyqtSignal(dict)
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
@@ -56,6 +66,9 @@ class _TranslateWorker(QThread):
             result = pluginscan.translate_selected(
                 self._project_root, self._selected, progress=report,
                 game_root=self._game_root,
+                file_event=lambda name, status, detail="": self.file_event.emit(
+                    str(name), str(status), str(detail)),
+                log=lambda line: self.log_line.emit(str(line)),
             )
             self.done.emit(result)
         except _TranslationCancelled:
@@ -134,6 +147,28 @@ def _auto_game_path(settings: QSettings, project_root: Path) -> Path | None:
     return None
 
 
+class _ScanWorker(QThread):
+    """Scan plugins in background to avoid freezing the UI."""
+    # Read-only and time-bounded: on app shutdown the main window's generic
+    # QThread sweeper should wait for the scan to finish instead of calling
+    # terminate() on a live Python thread (which can abort the process).
+    _graceful_shutdown_only = True
+    done = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, root: Path):
+        super().__init__()
+        self._root = Path(root)
+
+    def run(self):
+        try:
+            import scripts.scan_plugins as scanner
+            report = scanner.scan(self._root)
+            self.done.emit(report)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
 class ScanPluginsTab(QWidget):
     """Scan plugins, pick candidates, translate selected, sync to game."""
 
@@ -144,7 +179,13 @@ class ScanPluginsTab(QWidget):
         self.game_root: Path | None = None
         self.candidates: list[dict] = []
         self.selected_names: list[str] = []
+        self.checked: set[int] = set()
+        self._by_file: dict[str, list[int]] = {}
         self._worker: _TranslateWorker | None = None
+        self._scan_worker: _ScanWorker | None = None
+        # Translation tab that took over the run view for the current plugin
+        # run (None when the run only shows the local progress bar).
+        self._plugin_run_tab = None
         self.settings = QSettings(ORG_NAME, APP_NAME)
 
         layout = QVBoxLayout(self)
@@ -184,11 +225,60 @@ class ScanPluginsTab(QWidget):
         layout.addWidget(self.progress_label)
         layout.addWidget(self.progress_bar)
 
+        # Translation result row — shown inline after a run, analogous to the
+        # Translation tab's "Translation results" card + "Open output folder".
+        result_row = QHBoxLayout()
+        self.translate_result_label = QLabel("")
+        self.translate_result_label.setWordWrap(True)
+        self.translate_result_label.hide()
+        self.open_output_button = QPushButton("📂 Open output folder")
+        self.open_output_button.setVisible(False)
+        self.open_output_button.clicked.connect(self.open_output_folder)
+        result_row.addWidget(self.translate_result_label, 1)
+        result_row.addWidget(self.open_output_button)
+        layout.addLayout(result_row)
+
+        splitter = QSplitter(Qt.Horizontal)
+        # Left: tree
+        left_widget = QWidget()
+        left_layout = QVBoxLayout(left_widget)
+        left_layout.setContentsMargins(0,0,0,0)
+        left_label = QLabel("Files / Plugins / Params (check file to select all)")
+        left_layout.addWidget(left_label)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["File / Kind", "Plugin", "Parameter", "Text"])
-        self.tree.header().setSectionResizeMode(3, self.tree.header().Stretch)
+        self.tree.setHeaderLabels(["File", "Plugin", "Param"])
+        self.tree.header().setSectionResizeMode(0, self.tree.header().ResizeToContents)
         self.tree.itemChanged.connect(self._on_item_changed)
-        layout.addWidget(self.tree, 1)
+        self.tree.itemSelectionChanged.connect(self._on_tree_selection_changed)
+        left_layout.addWidget(self.tree)
+        splitter.addWidget(left_widget)
+        # Right: candidates
+        right_widget = QWidget()
+        right_layout = QVBoxLayout(right_widget)
+        right_layout.setContentsMargins(0,0,0,0)
+        self.cand_info_label = QLabel("Select a node on the left to see candidates.")
+        right_layout.addWidget(self.cand_info_label)
+        cand_btn_row = QHBoxLayout()
+        self.btn_select_all_shown = QPushButton("Select all shown")
+        self.btn_select_all_shown.clicked.connect(self._select_all_shown)
+        self.btn_unselect_all_shown = QPushButton("Unselect all shown")
+        self.btn_unselect_all_shown.clicked.connect(self._unselect_all_shown)
+        cand_btn_row.addWidget(self.btn_select_all_shown)
+        cand_btn_row.addWidget(self.btn_unselect_all_shown)
+        cand_btn_row.addStretch(1)
+        right_layout.addLayout(cand_btn_row)
+        self.cand_table = QTableWidget()
+        self.cand_table.setColumnCount(3)
+        self.cand_table.setHorizontalHeaderLabels(["✓", "Kind/Info", "Text"])
+        self.cand_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.cand_table.verticalHeader().setVisible(False)
+        self.cand_table.setWordWrap(True)
+        self.cand_table.itemChanged.connect(self._on_cand_table_item_changed)
+        right_layout.addWidget(self.cand_table)
+        splitter.addWidget(right_widget)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 2)
+        layout.addWidget(splitter, 1)
 
         actions = QHBoxLayout()
         select_all = QPushButton("Select all")
@@ -226,6 +316,21 @@ class ScanPluginsTab(QWidget):
             self.path_edit.setText(path)
             self._remember_game_path(Path(path))
 
+    def refresh_from_config(self) -> None:
+        """React to global config changes from the main window.
+
+        Only fills an empty path box; never overwrites a path the user typed
+        or picked. Kept cheap and side-effect-free so the main window can call
+        it on every config change.
+        """
+        try:
+            if not self.path_edit.text().strip():
+                auto = _auto_game_path(self.settings, self.project_root)
+                if auto is not None:
+                    self.path_edit.setText(str(auto))
+        except Exception:
+            pass
+
     def scan(self):
         root = Path(self.path_edit.text().strip() or ".").expanduser()
         plugins_dir = _find_plugins_dir(root)
@@ -236,13 +341,21 @@ class ScanPluginsTab(QWidget):
         self.game_root = _game_root_from_plugins_dir(plugins_dir) or root
         self._remember_game_path(root)
 
-        try:
-            import scripts.scan_plugins as scanner
-            report = scanner.scan(root)
-        except Exception as exc:
-            QMessageBox.critical(self, "Scan Plugins", f"Scan failed:\n{exc}")
-            return
+        self.scan_button.setEnabled(False)
+        self.summary.setText("Scanning... please wait.")
+        self.progress_label.setText("Scanning plugins...")
+        self.progress_label.show()
+        self.progress_bar.setRange(0, 0)  # busy indicator
+        self.progress_bar.show()
 
+        worker = _ScanWorker(root)
+        self._scan_worker = worker
+        worker.done.connect(self._on_scan_done)
+        worker.failed.connect(self._on_scan_failed)
+        worker.finished.connect(self._on_scan_finished)
+        worker.start()
+
+    def _on_scan_done(self, report):
         header = list(report.get("candidates", []))
         draw = list(report.get("draw_candidates", []))
         params = list(report.get("param_candidates", []))
@@ -261,37 +374,38 @@ class ScanPluginsTab(QWidget):
             c.setdefault("origin", "plugins")
             c.setdefault("kind", "parameter")
         self.candidates = header + draw + params
+        self.checked = set()  # reset selection on new scan
 
         self.tree.blockSignals(True)
         self.tree.clear()
-        by_file: dict[str, list[int]] = {}
+        self._by_file = {}
         for i, c in enumerate(self.candidates):
-            by_file.setdefault(str(c.get("file", "")), []).append(i)
-        for fname in sorted(by_file.keys()):
-            group = QTreeWidgetItem([fname, "", "", ""])
-            group.setFlags(group.flags() | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
-            group.setCheckState(0, Qt.Unchecked)
+            self._by_file.setdefault(str(c.get("file", "")), []).append(i)
+        for fname in sorted(self._by_file.keys()):
+            group = QTreeWidgetItem([fname, "", ""])
+            group.setFlags(group.flags() | Qt.ItemIsUserCheckable)
+            idxs = self._by_file[fname]
+            all_checked = all(i in self.checked for i in idxs) if idxs else False
+            any_checked = any(i in self.checked for i in idxs) if idxs else False
+            if all_checked:
+                group.setCheckState(0, Qt.Checked)
+            elif any_checked:
+                group.setCheckState(0, Qt.PartiallyChecked)
+            else:
+                group.setCheckState(0, Qt.Unchecked)
+            group.setData(0, Qt.UserRole, fname)
             self.tree.addTopLevelItem(group)
-            for idx in by_file[fname]:
-                c = self.candidates[idx]
-                child = QTreeWidgetItem([
-                    str(c.get("kind", "")),
-                    str(c.get("plugin", "")),
-                    str(c.get("param", "")),
-                    str(c.get("text", "")),
-                ])
-                child.setFlags(child.flags() | Qt.ItemIsUserCheckable)
-                child.setCheckState(0, Qt.Unchecked)
-                child.setData(0, Qt.UserRole, idx)
-                group.addChild(child)
             group.setExpanded(True)
         self.tree.blockSignals(False)
+        self.cand_table.setRowCount(0)
+        self.cand_info_label.setText("Select a file on the left to see its candidates.")
 
         parts = []
         if header:
             parts.append(f"{len(header)} header")
         parts.append(f"{len(draw)} code/quest")
         parts.append(f"{len(params)} plugin parameters")
+        plugins_dir = self.plugins_source_dir
         source_note = f"Source: {plugins_dir}."
         if report.get("plugins_js"):
             source_note += f" plugins.js: {report['plugins_js']}."
@@ -300,32 +414,198 @@ class ScanPluginsTab(QWidget):
             f"{source_note} Copies target: {self._workspace_scripts()}"
         )
 
+    def _on_scan_failed(self, message: str):
+        QMessageBox.critical(self, "Scan Plugins", f"Scan failed:\n{message}")
+        self.summary.setText("Scan failed.")
+
+    def _on_scan_finished(self):
+        self.scan_button.setEnabled(True)
+        self.progress_label.hide()
+        self.progress_bar.setRange(0, 1)
+        self.progress_bar.hide()
+        worker = self._scan_worker
+        if worker is not None:
+            worker.deleteLater()
+        self._scan_worker = None
+
     def _on_item_changed(self, item, column):
         if column != 0:
             return
-        # Keep parent tristate in sync
-        pass  # Qt.ItemIsAutoTristate handles parent; we just need to not fight it
+        fname = item.data(0, Qt.UserRole)
+        if not isinstance(fname, str):
+            return
+        idxs = self._by_file.get(fname, [])
+        state = item.checkState(0)
+        self.tree.blockSignals(True)
+        if state == Qt.Checked:
+            for i in idxs:
+                self.checked.add(i)
+        elif state == Qt.Unchecked:
+            for i in idxs:
+                self.checked.discard(i)
+        # PartiallyChecked shouldn't be set by user; normalize by keeping current checked
+        self.tree.blockSignals(False)
+        # refresh table if this file is shown
+        sel = self.tree.selectedItems()
+        if sel and sel[0].data(0, Qt.UserRole) == fname:
+            self._populate_cand_table_for_file(fname)
+
+    def _on_tree_selection_changed(self):
+        items = self.tree.selectedItems()
+        if not items:
+            self.cand_table.setRowCount(0)
+            self.cand_info_label.setText("Select a file on the left to see its candidates.")
+            return
+        item = items[0]
+        fname = item.data(0, Qt.UserRole)
+        if isinstance(fname, str):
+            self._populate_cand_table_for_file(fname)
+        else:
+            self.cand_table.setRowCount(0)
+            self.cand_info_label.setText("Select a file node.")
+
+    def _populate_cand_table_for_file(self, fname: str):
+        idxs = self._by_file.get(fname, [])
+        self.cand_info_label.setText(f"File: {fname}  ({len(idxs)} candidates)")
+        self.cand_table.blockSignals(True)
+        self.cand_table.setRowCount(0)
+        for row, idx in enumerate(idxs):
+            if idx < 0 or idx >= len(self.candidates):
+                continue
+            c = self.candidates[idx]
+            self.cand_table.insertRow(row)
+            # col0: checkbox
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            chk.setCheckState(Qt.Checked if idx in self.checked else Qt.Unchecked)
+            chk.setData(Qt.UserRole, idx)
+            self.cand_table.setItem(row, 0, chk)
+            # col1: kind/info
+            kind = str(c.get("kind", ""))
+            plugin = str(c.get("plugin", ""))
+            param = str(c.get("param", ""))
+            if kind == "param_json_text":
+                jp = str(c.get("json_path", ""))
+                if jp:
+                    param = f"{param} [{jp}]"
+            info = f"{kind}\nplugin: {plugin}\nparam: {param}"
+            info_item = QTableWidgetItem(info)
+            info_item.setFlags(Qt.ItemIsEnabled)
+            self.cand_table.setItem(row, 1, info_item)
+            # col2: text
+            text = str(c.get("text", ""))
+            text_item = QTableWidgetItem(text)
+            text_item.setFlags(Qt.ItemIsEnabled)
+            self.cand_table.setItem(row, 2, text_item)
+        self.cand_table.resizeRowsToContents()
+        self.cand_table.blockSignals(False)
+
+    def _on_cand_table_item_changed(self, item):
+        if item.column() != 0:
+            return
+        idx = item.data(Qt.UserRole)
+        if not isinstance(idx, int):
+            return
+        if item.checkState() == Qt.Checked:
+            self.checked.add(idx)
+        else:
+            self.checked.discard(idx)
+        # update corresponding group checkbox state
+        # find which file contains this idx
+        for fname, idxs in self._by_file.items():
+            if idx in idxs:
+                # update group
+                for i in range(self.tree.topLevelItemCount()):
+                    g = self.tree.topLevelItem(i)
+                    if g.data(0, Qt.UserRole) == fname:
+                        self.tree.blockSignals(True)
+                        all_checked = all(j in self.checked for j in idxs) if idxs else False
+                        any_checked = any(j in self.checked for j in idxs) if idxs else False
+                        if all_checked:
+                            g.setCheckState(0, Qt.Checked)
+                        elif any_checked:
+                            g.setCheckState(0, Qt.PartiallyChecked)
+                        else:
+                            g.setCheckState(0, Qt.Unchecked)
+                        self.tree.blockSignals(False)
+                        break
+                break
+
+    def _select_all_shown(self):
+        for row in range(self.cand_table.rowCount()):
+            chk = self.cand_table.item(row, 0)
+            if chk is None:
+                continue
+            idx = chk.data(Qt.UserRole)
+            if isinstance(idx, int):
+                self.checked.add(idx)
+                chk.setCheckState(Qt.Checked)
+        # refresh group states for current file
+        sel = self.tree.selectedItems()
+        if sel:
+            fname = sel[0].data(0, Qt.UserRole)
+            if isinstance(fname, str):
+                idxs = self._by_file.get(fname, [])
+                for i in range(self.tree.topLevelItemCount()):
+                    g = self.tree.topLevelItem(i)
+                    if g.data(0, Qt.UserRole) == fname:
+                        self.tree.blockSignals(True)
+                        g.setCheckState(0, Qt.Checked)
+                        self.tree.blockSignals(False)
+                        break
+
+    def _unselect_all_shown(self):
+        for row in range(self.cand_table.rowCount()):
+            chk = self.cand_table.item(row, 0)
+            if chk is None:
+                continue
+            idx = chk.data(Qt.UserRole)
+            if isinstance(idx, int):
+                self.checked.discard(idx)
+                chk.setCheckState(Qt.Unchecked)
+        sel = self.tree.selectedItems()
+        if sel:
+            fname = sel[0].data(0, Qt.UserRole)
+            if isinstance(fname, str):
+                for i in range(self.tree.topLevelItemCount()):
+                    g = self.tree.topLevelItem(i)
+                    if g.data(0, Qt.UserRole) == fname:
+                        self.tree.blockSignals(True)
+                        g.setCheckState(0, Qt.Unchecked)
+                        self.tree.blockSignals(False)
+                        break
 
     def _set_all_checked(self, on: bool):
+        if on:
+            self.checked = set(range(len(self.candidates)))
+        else:
+            self.checked = set()
+        # update all group states
         self.tree.blockSignals(True)
         for i in range(self.tree.topLevelItemCount()):
             group = self.tree.topLevelItem(i)
-            for j in range(group.childCount()):
-                child = group.child(j)
-                child.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
+            fname = group.data(0, Qt.UserRole)
+            if not isinstance(fname, str):
+                continue
+            idxs = self._by_file.get(fname, [])
+            all_checked = all(j in self.checked for j in idxs) if idxs else False
+            any_checked = any(j in self.checked for j in idxs) if idxs else False
+            if all_checked:
+                group.setCheckState(0, Qt.Checked)
+            elif any_checked:
+                group.setCheckState(0, Qt.PartiallyChecked)
+            else:
+                group.setCheckState(0, Qt.Unchecked)
         self.tree.blockSignals(False)
+        # refresh current table
+        sel = self.tree.selectedItems()
+        if sel:
+            fname = sel[0].data(0, Qt.UserRole)
+            if isinstance(fname, str):
+                self._populate_cand_table_for_file(fname)
 
     def _selected_candidates(self) -> list[dict]:
-        selected = []
-        for i in range(self.tree.topLevelItemCount()):
-            group = self.tree.topLevelItem(i)
-            for j in range(group.childCount()):
-                child = group.child(j)
-                if child.checkState(0) == Qt.Checked:
-                    idx = child.data(0, Qt.UserRole)
-                    if isinstance(idx, int) and 0 <= idx < len(self.candidates):
-                        selected.append(self.candidates[idx])
-        return selected
+        return [self.candidates[i] for i in sorted(self.checked) if 0 <= i < len(self.candidates)]
 
     def _workspace_scripts(self) -> Path:
         return self.project_root / "game_plaguins_tr" / "scripts"
@@ -364,6 +644,14 @@ class ScanPluginsTab(QWidget):
         if not selected:
             QMessageBox.warning(self, "Scan Plugins", "Select candidates first.")
             return
+        has_json = any(c.get("kind") == "param_json_text" for c in selected)
+        if has_json:
+            QMessageBox.information(
+                self, "Scan Plugins",
+                "Selected JSON-in-string parameter entries (param_json_text).\n"
+                "Automatic write-back is supported (experimental): the JSON parameter literal "
+                "will be rebuilt. Always review the result and keep backups (.orig)."
+            )
         if self.plugins_source_dir is not None:
             names = sorted({c["file"] for c in selected})
             pluginscan.copy_in(self.project_root, self.plugins_source_dir, names)
@@ -377,6 +665,8 @@ class ScanPluginsTab(QWidget):
         if reply != QMessageBox.Yes:
             return
 
+        self.translate_result_label.hide()
+        self.open_output_button.setVisible(False)
         self._set_translating(True)
         self.progress_label.setText("Preparing translation…")
         self.progress_bar.setRange(0, max(1, len(selected)))
@@ -389,7 +679,52 @@ class ScanPluginsTab(QWidget):
         worker.failed.connect(self._on_translate_failed)
         worker.cancelled.connect(self._on_translate_cancelled)
         worker.finished.connect(self._on_translate_finished)
+
+        # Show the run in the Translation tab's execution view (file table with
+        # statuses/progress + translation log), exactly like the dialog-
+        # translation flow. If the Translation tab cannot take the run over
+        # (a dialog run is active), fall back to the local progress bar here
+        # and jump to the Translation page when the run finishes.
+        self._plugin_run_tab = None
+        tt = self._translation_tab()
+        if tt is not None and hasattr(tt, "begin_plugin_translation_run"):
+            names = sorted({str(c.get("file")) for c in selected if c.get("file")})
+            try:
+                if tt.begin_plugin_translation_run(names):
+                    self._plugin_run_tab = tt
+                    tt._plugin_run_stop = worker.requestInterruption
+                    worker.file_event.connect(self._on_plugin_file_event)
+                    worker.log_line.connect(self._on_plugin_log_line)
+            except Exception:
+                self._plugin_run_tab = None
+        if self._plugin_run_tab is not None:
+            self._open_translation_page()
         worker.start()
+
+    def _translation_tab(self):
+        """The main window's Translation tab, when this tab is embedded."""
+        try:
+            return getattr(self.window(), "translation_tab", None)
+        except Exception:
+            return None
+
+    def _on_plugin_file_event(self, filename, status, detail):
+        tt = self._plugin_run_tab
+        if tt is None:
+            return
+        try:
+            tt.update_plugin_file_row(filename, status, detail)
+        except Exception:
+            pass
+
+    def _on_plugin_log_line(self, line):
+        tt = self._plugin_run_tab
+        if tt is None:
+            return
+        try:
+            tt.append_plugin_log(line)
+        except Exception:
+            pass
 
     def _set_translating(self, active: bool):
         self.translate_button.setEnabled(not active)
@@ -412,25 +747,64 @@ class ScanPluginsTab(QWidget):
         self.progress_label.setText(message or "Translating…")
 
     def _on_translate_done(self, result: dict):
-        box = QMessageBox(self)
-        box.setWindowTitle("Scan Plugins")
+        # Show the result inline on this tab (like the Translation tab's results
+        # card) and finalize the run view when the Translation tab took the run
+        # over; otherwise jump there now (same scheme as dialog translation).
         errors = result.get("errors") or []
-        box.setIcon(QMessageBox.Warning if errors else QMessageBox.Information)
-        box.setText(
-            f"Translated {result['translated']}, skipped {result['skipped']}.\n"
-            f"Tokens in/out: {result['tokens'][0]}/{result['tokens'][1]}.\n"
-            f"Output in {self._workspace_out()}."
+        text = (
+            f"Translated {result['translated']}, skipped {result['skipped']}. "
+            f"Tokens in/out: {result['tokens'][0]}/{result['tokens'][1]}. "
+            f"Output: {self._workspace_out()}."
         )
         if errors:
-            box.setInformativeText(f"{len(errors)} string(s)/file(s) could not be translated.")
-            box.setDetailedText("\n".join(str(e) for e in errors))
-        box.exec_()
-        self._open_translation_page()
+            text += f" {len(errors)} string(s)/file(s) could not be translated (hover for details)."
+        self.translate_result_label.setText(text)
+        self.translate_result_label.setToolTip("\n".join(str(e) for e in errors))
+        self.translate_result_label.show()
+        self.open_output_button.setVisible(True)
+        tt = self._plugin_run_tab
+        if tt is not None:
+            try:
+                tt.finish_plugin_translation_run(result)
+            except Exception:
+                pass
+        else:
+            self._open_translation_page()
+
+    def _open_translation_page(self):
+        """Jump to the Translation page — same scheme as the dialog-translation
+        flow (workflow_tab): switch_page(PAGE_TRANSLATION), falling back to the
+        content stack index plus nav-button state sync."""
+        win = self.window()
+        try:
+            if hasattr(win, "switch_page"):
+                page = getattr(win, "PAGE_TRANSLATION", 4)
+                win.switch_page(page)
+            elif hasattr(win, "content_stack"):
+                win.content_stack.setCurrentIndex(4)
+                if hasattr(win, "nav_buttons"):
+                    for i, btn in enumerate(win.nav_buttons):
+                        btn.setChecked(i == 4)
+        except Exception:
+            pass
 
     def _on_translate_failed(self, message: str):
+        tt = self._plugin_run_tab
+        if tt is not None:
+            try:
+                tt.finish_plugin_translation_run(error=message)
+            except Exception:
+                pass
         QMessageBox.critical(self, "Scan Plugins", f"Translation failed:\n{message}")
 
     def _on_translate_cancelled(self):
+        tt = self._plugin_run_tab
+        if tt is not None:
+            try:
+                tt.finish_plugin_translation_run(
+                    error="Translation cancelled", cancelled=True)
+            except Exception:
+                pass
         QMessageBox.information(
             self, "Scan Plugins",
             "Translation cancelled. Files already written in this run were kept; "
@@ -445,11 +819,23 @@ class ScanPluginsTab(QWidget):
         self.progress_bar.setValue(0)
         self._set_translating(False)
 
-    def _open_translation_page(self):
-        """Open the Translation page after translating selected candidates."""
-        parent = self.parent()
-        if parent is not None and hasattr(parent, "_open_manual_translation_page"):
-            parent._open_manual_translation_page()
+    def open_output_folder(self):
+        """Open the translated-plugin output folder (like the Translation tab)."""
+        self.open_folder(self._workspace_out())
+
+    def open_folder(self, folder_path):
+        """Open a folder in the system file explorer."""
+        try:
+            import platform
+            import subprocess
+            if platform.system() == "Windows":
+                subprocess.run(["explorer", str(folder_path)])
+            elif platform.system() == "Darwin":  # macOS
+                subprocess.run(["open", str(folder_path)])
+            else:  # Linux
+                subprocess.run(["xdg-open", str(folder_path)])
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Failed to open folder:\n{str(e)}")
 
     def sync_to_game(self):
         import modules.pluginscan as pluginscan

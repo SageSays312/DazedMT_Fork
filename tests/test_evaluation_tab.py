@@ -502,8 +502,8 @@ class EvaluationTabTests(unittest.TestCase):
         self.app.processEvents()
 
     def test_history_selects_current_prepared_run_without_saving_it(self):
-        prepared = Path("/tmp/current-prepared-evaluation")
-        saved = Path("/tmp/saved-completed-evaluation")
+        prepared = Path("/tmp/current-prepared-evaluation").resolve()
+        saved = Path("/tmp/saved-completed-evaluation").resolve()
         saved_run = {
             "run_dir": saved,
             "run_id": "saved",
