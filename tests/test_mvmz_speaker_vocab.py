@@ -437,6 +437,81 @@ class MVMZSpeakerVocabTests(unittest.TestCase):
             mvmz.setSpeakerParseMode(orig_parse)
             mvmz.resetSpeakerState()
 
+    def _run_nameplate_scan(self, page, firstline=True):
+        """Run a parse-mode scan with an English source regex; return collected."""
+        orig_first = mvmz.FIRSTLINESPEAKERS
+        orig_lang = mvmz.LANGREGEX
+        orig_parse = mvmz.SPEAKER_PARSE_MODE
+        orig_t = mvmz.translateAI
+        mvmz.FIRSTLINESPEAKERS = firstline
+        mvmz.LANGREGEX = r"[A-Za-z]+"
+        mvmz.resetSpeakerState()
+        mvmz.setSpeakerParseMode(True)
+        mvmz.translateAI = lambda text, history, batch=False: [text, [0, 0]]
+        try:
+            mvmz.searchCodes(page, None, [], "Map001.json")
+            return list(mvmz.SPEAKER_COLLECTED)
+        finally:
+            mvmz.translateAI = orig_t
+            mvmz.FIRSTLINESPEAKERS = orig_first
+            mvmz.LANGREGEX = orig_lang
+            mvmz.setSpeakerParseMode(orig_parse)
+            mvmz.resetSpeakerState()
+
+    def test_standalone_colour_nameplate_is_collected(self):
+        r"""\C[1]Name alone on a 401 line (dialogue next) is a nameplate."""
+        page = {
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": [r"\C[1]Cindy"]},
+                {"code": 401, "indent": 0, "parameters": [r"\C[0]Ta-da! It's me!"]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ]
+        }
+        self.assertEqual(
+            self._run_nameplate_scan(page),
+            ["Cindy"],
+        )
+
+    def test_standalone_face_code_exclamation_is_not_collected(self):
+        """Face-code dialogue lines are not nameplates."""
+        page = {
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": [r"\F[C_Surprised5]Huh? What?"]},
+                {"code": 401, "indent": 0, "parameters": ["Really?"]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ]
+        }
+        self.assertEqual(self._run_nameplate_scan(page), [])
+
+    def test_standalone_colour_fragment_with_comma_is_not_collected(self):
+        """Mid-sentence colour-code fragments ("Athena-chan,") are not names."""
+        page = {
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": [r"\C[0]Athena-chan,"]},
+                {"code": 401, "indent": 0, "parameters": ["don't forget the dungeon fish!"]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ]
+        }
+        self.assertEqual(self._run_nameplate_scan(page), [])
+
+    def test_standalone_colour_nameplate_requires_firstline_flag(self):
+        """The standalone nameplate heuristic is gated by FIRSTLINESPEAKERS."""
+        page = {
+            "list": [
+                {"code": 101, "indent": 0, "parameters": ["", 0, 0, 2]},
+                {"code": 401, "indent": 0, "parameters": [r"\C[1]Cindy"]},
+                {"code": 401, "indent": 0, "parameters": [r"\C[0]Ta-da! It's me!"]},
+                {"code": 0, "indent": 0, "parameters": []},
+            ]
+        }
+        self.assertEqual(
+            self._run_nameplate_scan(page, firstline=False),
+            [],
+        )
+
     def test_batch_collect_defers_unexpected_speaker_without_live_call(self):
         with (
             patch.dict(os.environ, {"BATCH_PHASE": "collect"}),

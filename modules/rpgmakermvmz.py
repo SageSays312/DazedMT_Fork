@@ -204,9 +204,9 @@ def refreshRuntimeConfig():
 
 # Config (Default)
 # FIRSTLINESPEAKERS: Guess speaker from first line.
-FIRSTLINESPEAKERS = False
+FIRSTLINESPEAKERS = True
 # INLINE401SPEAKERS: Extract speaker from "Name「dialogue」" inline format on 401 lines.
-INLINE401SPEAKERS = True
+INLINE401SPEAKERS = False
 # FACENAME101: Map face name -> speaker.
 FACENAME101 = False
 # Face name -> speaker mapping for FACENAME101.
@@ -248,7 +248,7 @@ FACENAME101_MAP_SORTED = sorted(FACENAME101_MAP.items(), key=lambda x: len(x[0])
 # BRFLAG: Newlines -> <br>.
 BRFLAG = False
 # FIXTEXTWRAP: Rewrap text to WIDTH/NOTEWIDTH.
-FIXTEXTWRAP = False
+FIXTEXTWRAP = True
 # IGNORETLTEXT: Skip Translated Text.
 IGNORETLTEXT = True
 # PRESERVEORIGINAL: Store Japanese source in _original fields (maps + database) for re-run safety.
@@ -261,13 +261,13 @@ TLSYSTEMSWITCHES = False
 JOIN408 = False
 
 # Dialogue / Scroll / Choices (Main Codes)
-CODE101 = False
-CODE401 = False
-CODE405 = False
-CODE102 = False
+CODE101 = True
+CODE401 = True
+CODE405 = True
+CODE102 = True
 
 # Optional
-CODE408 = False
+CODE408 = True
 # Code 408 continues an RPG Maker comment started by code 108. Only known
 # player-facing comment blocks should be sent for translation.
 
@@ -3346,6 +3346,41 @@ def searchCodes(page, pbar, jobList, filename, batch=None):
                         r"^[\\]+[cC]\[\d+\]【?(.+?)】?[\\]+[cC]\[\d+\](?:[\\]+[A-Za-z]+(?:\[[^\]]*\])?)*[\\]*$",
                         speakerWork,
                     )
+
+                # Standalone color-code nameplate: the whole 401 line is
+                # leading control codes (including a colour code) plus a
+                # short plausible name (\C[1]Cindy on its own line, dialogue
+                # on the next). The Colors pattern above only matches names
+                # wrapped between two colour codes. Shares the
+                # FIRSTLINESPEAKERS flag - same "first line holds only the
+                # speaker" semantics; the quote opener below is a Japanese
+                # convention this format lacks. Dialogue exclamations with
+                # face codes ("Huh? What?") and mid-sentence fragments
+                # ("Athena-chan,") also fit "codes + short text", so require
+                # a colour code and reject sentence punctuation - nameplates
+                # never carry ! ? or commas.
+                if (
+                    len(speakerList) == 0
+                    and FIRSTLINESPEAKERS is True
+                    and i + 1 < len(codeList)
+                    and "code" in codeList[i + 1]
+                    and codeList[i + 1]["code"] in [401, 405, -1]
+                ):
+                    plateMatch = re.match(
+                        r"^((?:\\[A-Za-z]+(?:\[[^\]]*\])?)+)(.+)$",
+                        speakerWork,
+                        re.DOTALL,
+                    )
+                    if plateMatch:
+                        plateCodes = plateMatch.group(1)
+                        plateCandidate = plateMatch.group(2).strip()
+                        if (
+                            plateCandidate
+                            and re.search(r"\\[cC]\[\d+\]", plateCodes)
+                            and not re.search(r"[!?，,]", plateCandidate)
+                            and _is_plausible_speaker(plateCandidate)
+                        ):
+                            speakerList = [plateCandidate]
 
                 # Colons
                 if len(speakerList) == 0:

@@ -865,7 +865,11 @@ class TestMVMZSourceOriginal(unittest.TestCase):
             value = "EN_LINE_A\nEN_LINE_B"
             return [[value], [0, 0]] if isinstance(text, list) else [value, [0, 0]]
 
-        out, _captured = _run_search_codes(page, translate_fn=two_lines)
+        # Pin FIXTEXTWRAP: the row-splitting behavior under test only applies
+        # when wrapping is off (with FIXTEXTWRAP on, newlines fold into spaces
+        # during the wrap pass). The module default is a local GUI setting.
+        with patch.object(mvmz, "FIXTEXTWRAP", False):
+            out, _captured = _run_search_codes(page, translate_fn=two_lines)
         rows = [cmd["parameters"][0] for cmd in _find_commands(out, 401)]
 
         self.assertEqual(rows, ["EN_LINE_A", "EN_LINE_B"])
